@@ -1,119 +1,51 @@
 # ios-fuxi
 
-## 当前进度：UniXNU / iPadOS 17.7，iPhone 14 Pro 布局（2026-11-03）
+在小米 13（fuxi，骁龙 8 Gen 2 / SM8550）上运行苹果系统的移植记录。
 
-小米 13 现在走的是 [UniXNU](https://unixnu.com/zh) 路线：系统是 iPadOS 17.7.11，机型身份是 iPhone 14 Pro，内核用 ljhhkx529 的 t50，再注入我们的按键补丁。日常镜像 `t50-mine` 刷在 boot_b，镜像文件不放进仓库。
+**当前路线**（2026-11-27）：
+- 系统：UniXNU 加 iOS 17.7（21H16）。
+- 机型身份：iPhone 14 Pro（D73AP / iPhone15,2）。
+- 内核：我们自己的 CI（[pyhs5g27vr-hue/unixnu-ci](https://github.com/pyhs5g27vr-hue/unixnu-ci)）编译，底子是 Kerfand f0ae963 设备树，再加上我们的补丁。
 
-| 功能 | 状态 |
+> 这是实验性移植，不是能日常放心用的系统。镜像里有苹果和第三方的二进制文件，所以不放进这个仓库。
+
+## 现在能用什么（2026-11-27 日常镜像 `eph1-btturbo`）
+
+| 功能 | 状态 | 说明 |
+| --- | --- | --- |
+| 开机、桌面、触摸 | ✅ | USB 调试串口（COM3）能实时输出内核日志，也能远程点击和截图 |
+| 电源键、音量键、亮度 | ✅ | |
+| iPhone 14 Pro 状态栏和灵动岛 | ✅ | 1179×2556 逻辑分辨率，由 GPU 缩放到 1080×2400 |
+| GPU（Metal） | ✅ | AdrenoMetal：Metal 转 Vulkan，Turnip 驱动 |
+| 应用、小组件、壁纸 | ✅ | |
+| 蓝牙 | ✅ | 11-27 修好，扫到 193 个设备 |
+| Wi-Fi | ⚠️ | 内核层正常（en0 启动，扫到 17 个网络），设置里看不到 Wi-Fi 入口，正在查 |
+| 蜂窝网络 | ⚠️ | 基带启动、读到 SIM 卡、射频在线搜网，还没注册上网络 |
+| 帧率 | ⚠️ | 中位数约 46 帧，目标是先稳在 60 |
+| 闲置 16 分钟卡死 | ❌ | 原因未找到，看门狗会把手机拉回 fastboot |
+| 音频、相机、传感器、Face ID | ❌ | |
+
+## 进度记录
+
+- **[时间线](progress/TIMELINE.md)**：从 iOS 16 路线到现在，每天一行。
+- **[2026-11-27](progress/2026-11-27/README.md)**：修好蓝牙；基带追平上游并修了一个空转 bug；帧率摸底；直通分析；新增无人值守测试规矩。
+- 更早的每日记录在 [progress/](progress/)，按日期分目录。
+
+## 仓库目录
+
+| 目录 | 内容 |
 | --- | --- |
-| 进桌面、触摸 | ✅ |
-| iPhone 14 Pro 布局 + 灵动岛 | ✅ |
-| 电源键 / 音量键 | ✅ PMIC 轮询注入；没有音频，所以音量条不出现 |
-| 亮度条 | ✅ 作者内核自带的 DSI 亮度（DCS 0x51） |
-| USB 调试串口 | ✅ 开机约 40 秒后电脑出现 COM3，实时输出内核日志 |
-| 顶部红条 "rdar:45025538"、控制中心缩在中间 | ❌ 屏幕 360×800 pt 不是真 iPhone 尺寸，需要改显示驱动 |
-| 小组件 / 文字空白、壁纸黑 | ❌ GPU 插件缺 bridge 补丁 0020；壁纸需要 PNG 覆盖 |
-| 音频、Wi-Fi、蓝牙、相机 | ❌ |
+| [progress/](progress/) | 每日进度：做法、读数、当天用的脚本 |
+| [docs/](docs/) | 专题文档；[docs/history/](docs/history/) 保存旧版首页，包括 iOS 16 路线和 iPadOS 阶段的说明 |
+| [docs-lanes/](docs-lanes/) | iOS 16 路线时期的分专题笔记（内存、显示、GPU 等） |
+| [local-workspace/](local-workspace/) | 2026-11-07 上传的本地脚本和补丁（BSD-2-Clause-Patent，只适用于这个目录） |
+| [shim/](shim/)、[xnu/](xnu/)、[tools/](tools/) | iOS 16 路线的 loader、XNU 补丁和工具，保留作参考 |
 
-每天的记录（做法、诊断读数、脚本）：
+## 相关仓库
 
-- [progress/2026-11-04/claude/README-night.md](progress/2026-11-04/claude/README-night.md)：壁纸和小组件排查，黑壁纸未修好；系统日志可从 Data 直接取
-- [progress/2026-11-04/claude](progress/2026-11-04/claude/README.md)：自带应用装上（数据迁移被跳过是原因）、卡顿原因、壁纸崩溃定位
-- [progress/2026-11-04](progress/2026-11-04/README-gpu-ci.md)：GPU 插件 CI（只编插件，UniXNU 793d6bddf7）
-- [progress/2026-11-03](progress/2026-11-03/claude/README.md)：iPhone 14 Pro 布局、USB 调试口、TWRP 读日志、红条和 GPU 的根因；同一天的[壁纸实验（重建载荷）](progress/2026-11-03/README.md)和 [USB 固件补丁](progress/2026-11-03/firmware-usb-power/README.md)
-- [progress/2026-11-02](progress/2026-11-02/README.md)：按键、亮度、打包陷阱（Data 种子藏在 FAT 空闲簇里）、壁纸 / GPU / iPhone 布局的调查
-- [progress/2026-11-01](progress/2026-11-01/README.md)：触摸、进桌面、帧率、按键注入
-
-下面是这个仓库原来的 iOS 16 路线说明，保留不动。
-
----
-
-**Apple's iOS 16 userland on a Xiaomi 13 (`fuxi`, Snapdragon 8 Gen 2 / SM8550).**
-
-This project runs Apple's open-source XNU kernel (xnu-8796, the iOS 16 generation) on the Xiaomi 13, with the **unmodified iOS 16.7 (20H392) userland of the iPhone X** on top: launchd, the system daemons, backboardd, SpringBoard and the stock apps. It is a fork of [ios-sweet](https://github.com/dipa-studio/ios-sweet), which did the same on the Redmi Note 10 Pro. The Sweet documentation is kept in [docs/sweet.md](docs/sweet.md).
-
-The phone boots to the iOS home screen. You can use the touchscreen and the hardware buttons and open apps such as Settings.
-
-> Experimental bring-up, not a usable phone OS. Most hardware is missing, rendering is done by the CPU, and Apple's security model is largely switched off. Do not put anything personal on it.
-
-## Status
-
-| Area | State |
+| 仓库 | 用途 |
 | --- | --- |
-| Boot | Stock Xiaomi bootloader → temporary `fastboot boot` of our loader → XNU. Nothing is flashed to the boot partitions |
-| Loader | Bare-metal arm64 loader (`shim/fuxi-loader`) with a USB control interface on a second core for logs, RAM reads and diagnostics while XNU runs |
-| CPU | 7 of the 8 cores. The loader caps the cluster clocks through EPSS, which keeps the SoC around 51 °C in sustained use (peaks near 63 °C without the caps) |
-| Storage | Own UFS host driver. The iOS root is a journaled HFS+ image stored as a pinned file inside Android's `userdata`; XNU reads it through an extent table (patch 0088) |
-| Display | 1080×2400 DSC panel. CoreAnimation renders on the CPU, frames are copied to the bootloader framebuffer at 60 Hz |
-| Touch | FTS touch controller over SPI, delivered as HID digitizer events with adaptive polling |
-| Buttons | Power (PMK8550 PON) and volume down/up (PMK8550 PON, PM8550 GPIO) over the SPMI arbiter, as HID keys. Power turns the display off and on |
-| GPU | Adreno A740 bring-up in the loader: the GMU firmware boots, the HFI handshake completes and the GPU core is powered. Command-processor stages are written but not yet tested on the device. No GPU driver in XNU yet |
-| Not working | Wi-Fi, Bluetooth, cellular, audio, camera, sensors, Face ID / SEP, GPU acceleration in iOS |
-
-### Milestone 7 memory layout
-
-The offline 0097 images select 5088 MiB of XNU RAM at `0x8c0000000`, with
-32 MiB at `0x9fe000000` reserved for GPU scratch, firmware and handoff. This
-uses the observed contiguous 5 GiB bank; upper-bank runtime validation is
-pending. `mkadt-fuxi.py --ram-layout 1g` preserves the old 1 GiB XNU window.
-See the [memory audit and address map](docs-lanes/memory.md).
-
-## How it boots
-
-```
-fastboot boot fuxi-xnu-boot.img
-  -> fuxi-loader (Linux Image header, MMU off)
-       - reads the live device tree, sets up RAM, display and CPU clocks
-       - starts a USB monitor on a second core
-       - jumps to XNU with an Apple device tree (ADT)
-  -> XNU -> UFS driver -> HFS+ root (file extents inside userdata)
-  -> launchd -> backboardd -> SpringBoard
-```
-
-The host side, `tools/fuxi-xnu-monitor.py`, talks to the loader over USB. It streams the kernel console, samples temperatures and clocks, applies CPU clock limits and resets the phone back to Android when a session ends.
-
-## Repository layout
-
-| Path | What |
-| --- | --- |
-| `xnu/patches/` | Kernel patches. 0001–0081 come from ios-sweet, 0082 onwards are Fuxi (RAM, UFS, extent root, SMP, touch, buttons, display) |
-| `tools/build-fuxi-native.sh` | Native kernel build on an Apple-silicon Mac |
-| `shim/fuxi-loader/` | The Fuxi loader and its boot image build (`build.sh`) |
-| `shim/fuxi-probe/` | Hardware probes linked into the loader: display, touch, thermal/EPSS, GPU (`gpu.c`) |
-| `tools/fuxi-*.py`, `tools/mkadt-fuxi.py` | USB monitor, GPU probe decoder, ADT builder, root staging, DTB inspection |
-| `tools/mkiosroot.sh`, `tools/sweet-root-tweaks.py` | Build the iOS root image from the IPSW and apply the bring-up changes |
-| `xnu/fuxi-sys/`, `tools/fuxi-audio/`, `tools/fuxi-sb/`, `tools/fuxi-sys-root.py` | Opt-in P-SYS system fixes (patch 0107, HAL plug-in, SpringBoard library, root edits) |
-| `docs-lanes/` | Per-subsystem notes: GPU, thermal, buttons, touch/display |
-| `docs/sweet.md` | The original ios-sweet README |
-
-Not in git: partition backups, device trees, recovery images, Apple firmware and root images, GPU firmware and build outputs. They contain device serials and calibration data, or files that cannot be redistributed. The GPU firmware (`gmu_gen70200.bin`, `a740_sqe.fw`) comes from linux-firmware and is passed to the loader build through environment variables.
-
-## Building
-
-1. **Kernel:** build xnu-8796 on macOS with [blacktop/darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build) (`MACOS_VERSION=13.5`) with `xnu/patches/` applied, or use `tools/build-fuxi-native.sh` (see [xnu/README.md](xnu/README.md)).
-2. **iOS root:** `tools/mkiosroot.sh` and `tools/fuxi-stage-root.py` build the HFS+ root from the iOS 16.7 IPSW, which you supply.
-3. **Payload and loader:** `tools/mkadt-fuxi.py` and `tools/mkpayload.py` pack the kernel and ADT, then `shim/fuxi-loader/build.sh <payload>` builds the boot image with an LLVM toolchain (`CLANG`, `LLD`, `OBJCOPY` and `MKBOOTIMG` environment variables).
-4. **Run:** `fastboot boot` the image, then attach `tools/fuxi-xnu-monitor.py`.
-
-You need an unlocked bootloader, a rooted recovery for installing the root file, and backups of your critical partitions (`tools/fuxi-backup-critical.py`). Everything here is temporary-boot only, but you can still lose data.
-
-## Credits
-
-- **HackiOS ([kernel](https://github.com/oosexgang/hackios-xnu-kernel), APSL 2.0; [userland](https://github.com/oosexgang/hackios-xnu-userland), MIT) by OOSEX GANG**: xnu + iOS 16.5 on the POCO X5 Pro. Ported or adapted, each with its licence header kept:
-  - Wi-Fi iOS side: the iOS Wi-Fi interface, Apple80211 ioctl/station bridge, property-only WLAN discovery, network-stack stand-in and WPA2 arithmetic (`xnu/fuxi-wifi-ios/`, patch 0104); see [P-WIFI](docs-lanes/wifi-ios.md).
-  - Turnip: the ir3 default-rounding fix (`tools/patches/mesa-fuxi-ir3-round-default.patch`); see [P-MESA](docs-lanes/mesa-port.md).
-  - Buttons: AMFI/Sandbox query layouts, debounce/bus-lock ideas, tap-to-wake through `TouchDetectionMode` and the button usage map (`xnu/fuxi-h1/`, MIT notice in `fuxi_key_state.h`); see [kernel H1](docs-lanes/kernel-h1.md#reference-credit).
-  - Cooling: the launchd on-demand pass (`tools/launchd-on-demand.py`), the mediaserverd/SpringBoard Metal denial and the cpuload log, sleep refusal and xpcproxy identity hunks (patch 0105); see [cooling](docs-lanes/cooling.md).
-  - Thermal pressure: the MIT `thermald` bridge from [hackios-xnu-userland](https://github.com/oosexgang/hackios-xnu-userland) `fcc3214` + `a79ff07`, adapted to our governor and opt-in launchd staging; see [thermal pressure to iOS](docs-lanes/cooling.md#thermal-pressure-to-ios).
-  - System: the privilege-by-entitlement table and uncontained container-path result (`xnu/fuxi-sys/`, patch 0107), the Speaker/Hawking/Actuator/Codec AudioServerPlugIn (`tools/fuxi-audio/`), the SpringBoard snapshot-format fix (`tools/fuxi-sb/`) and the respawn-job list; see [P-SYS](docs-lanes/sys-port.md).
-
-- **[metal2vulkan](https://github.com/steelbrain/metal2vulkan)** by Anees Iqbal and contributors: external AIR-to-SPIR-V translator, pinned to `720ef1ce9ae2a2068999a8675717418b9416283e`. Its declared licence is GPL-2.0-or-later OR LGPL-3.0-or-later; the Metal lane selects **LGPL-3.0-or-later** for a separate, replaceable `libmetal2vulkan.dylib` loaded with `dlopen`. No translator source is vendored or statically linked into FuxiMetal/XNU. The ignored build output includes corresponding library/adapter/dependency source, lockfile, LGPL/GPL texts, notices and an offline rebuild recipe. Preserve those materials and the rights/information needed to replace and debug modifications to the library when distributing it; dynamic loading alone does not discharge the obligations. Our original code retains its existing repository terms. See [Metal build, licensing and installation details](docs-lanes/metal.md#m5b-external-translator-and-offscreen-pipeline).
-
-- **[UniXNU](https://github.com/UniXNU/UniXNU) / NativeAdreno, NativeMetal, NativeMobileDisplay, NativeUfs and NativeHidInput contributors**: MIT NativeAdreno wire ABI and A7xx BR/BV submission framing; retained notice in `xnu/fuxi-adreno/LICENSE.NativeAdreno`. NativeMetal's CA encoder, queue and neutral depth/stencil adapters are adapted in FuxiMetal, with notice in `tools/fuxi-metal/LICENSE.NativeMetal` and the signed/staged bundle. Their cache design informed our Vulkan pipeline cache and the opt-in persistent translation/driver layers; the [GPU-CACHE audit and options](docs-lanes/metal-gpu-cache.md) adapt the approach without copying the export/import transport. See [M9b comparison and provenance](docs-lanes/metal-m9b.md). P-UNIXNU also adapts NativeMobileDisplay’s bounded/differential scanout copy and timer policy, and NativeUfs’s completion, response validation and DMA quarantine policy (source SPDX: BSD-2-Clause-Patent). Notices, including NativeUfs’s BSD-2-Clause `LICENSE`, are retained in `xnu/fuxi-unixnu/LICENSE.*`. See the [driver audit, provenance and default-off options](docs-lanes/unixnu-port.md). GPU-CLOCK adapts AdrenoFirmware BCM vote arithmetic and VCD grouping (BSD-2-Clause-Patent); the original notice is retained in `shim/fuxi-probe/LICENSE.AdrenoFirmware`. See [fixed GPU levels, DDR votes and clock diagnostics](docs-lanes/gpu-clock.md). GPU-SCANOUT adapts NativeMetal’s finished-frame GPU-copy and pixel-check design to our kernel blitter, with its MIT notice also retained in `xnu/fuxi-adreno/LICENSE.NativeMetal`; Fuxi display gating and per-submission surface leases are original code. See [GPU scanout](docs-lanes/gpu-scanout.md). TOUCH adapts [NativeHidInput](https://github.com/UniXNU/NativeHidInput) report batching and multi-finger/lift counters from `75efe1c5ee32b2da3ef8dc978adbdc683eef11a8`, `e43c2541133e25bdb48df564a4283888b64cc231`, `22f2dd454e8742f0639a737065f59ab42927a165` and `ba03e5d147452b2166aab7435d219fa10877672b` (BSD-2-Clause-Patent); notice in `xnu/fuxi-h1/LICENSE.NativeHidInput`. See the [touch comparison, log audit and opt-in control](docs-lanes/touch-display.md#unixnu-nativehidinput-report-fixes-2026-10-24). The [2026-10-24 port](docs-lanes/unixnu-port.md#unixnu-2026-10-24-port) adapts NativeAdreno `b686b90` cache handoff (MIT), NativeMetal `c6d29ca` present priority (MIT), and UniXNU `cb07499` union-directory lookup (BSD-2-Clause-Patent), each behind an optional boot argument.
-
-- **[ios-sweet](https://github.com/dipa-studio/ios-sweet) by [dipa-studio](https://github.com/dipa-studio)**: the original project this repository is forked from. The XNU port, the iOS userland bring-up, the kernel patches up to 0081 and most of the tooling come from it.
-- **Claude Opus 5.5 ([Anthropic](https://www.anthropic.com))**: AI pair engineer on the Xiaomi 13 bring-up: loader, XNU patches, drivers, thermal work and device testing.
-- **[OpenAI Codex](https://openai.com/codex)**: the GPU lane: GMU memory setup, firmware loading, HFI startup, GX power-up and the command-processor probe stages.
-- Built on Apple's open-source releases (xnu, IOHIDFamily, libpthread, hfs), [BearSSL](https://bearssl.org), [blacktop/darwin-xnu-build](https://github.com/blacktop/darwin-xnu-build), [ipsw](https://github.com/blacktop/ipsw), the Linux kernel (msm DRM, Qualcomm clock, interconnect and SMMU drivers) and linux-firmware for hardware details, Qualcomm/Xiaomi's published kernel sources, and [OrangeFox Recovery](https://orangefox.download).
-
-iOS itself is Apple's and is not distributed here.
+| [pyhs5g27vr-hue/unixnu-ci](https://github.com/pyhs5g27vr-hue/unixnu-ci) | 我们的内核和 GPU 插件 CI |
+| [Kerfand/UniXNU-Fuxi-Arm64e-iOS17](https://github.com/Kerfand/UniXNU-Fuxi-Arm64e-iOS17) | 上游：fuxi 的 iOS 17 设备树，基带、CPU 调频等代码从这里移植 |
+| [ljhhkx529/unixnu-fuxi](https://github.com/ljhhkx529/unixnu-fuxi) | 上游：fuxi 的 iPadOS 移植，有基带注册成功的记录 |
+| [UniXNU](https://unixnu.com/zh) | 底层：在非苹果 ARM64 硬件上运行 XNU |
