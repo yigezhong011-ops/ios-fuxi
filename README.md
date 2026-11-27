@@ -29,15 +29,15 @@
 
 - **[时间线](progress/TIMELINE.md)**：从 iOS 16 路线到现在，每天一行。
 - **[2026-11-27](progress/2026-11-27/README.md)**：修好蓝牙；基带追平上游并修了一个空转 bug；帧率摸底；直通分析；新增无人值守测试规矩。
-- 更早的每日记录在 [progress/](progress/)，按日期分目录。
+- **[每日进度索引](progress/README.md)**：每一天的每个记录文件和标题。
 
 ## 仓库目录
 
 | 目录 | 内容 |
 | --- | --- |
 | [progress/](progress/) | 每日进度：做法、读数、当天用的脚本 |
-| [docs/](docs/) | 专题文档；[docs/history/](docs/history/) 保存旧版首页，包括 iOS 16 路线和 iPadOS 阶段的说明 |
-| [docs-lanes/](docs-lanes/) | iOS 16 路线时期的分专题笔记（内存、显示、GPU 等） |
+| [docs/](docs/README.md) | 专题文档（有索引）；[docs/history/](docs/history/) 保存旧版首页，包括 iOS 16 路线和 iPadOS 阶段的说明 |
+| [docs-lanes/](docs-lanes/README.md) | iOS 16 路线时期的分专题笔记，按主题分组的索引 |
 | [local-workspace/](local-workspace/) | 2026-11-07 上传的本地脚本和补丁（BSD-2-Clause-Patent，只适用于这个目录） |
 | [shim/](shim/)、[xnu/](xnu/)、[tools/](tools/) | iOS 16 路线的 loader、XNU 补丁和工具，保留作参考 |
 
