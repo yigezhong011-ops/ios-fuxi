@@ -1,0 +1,8 @@
+# D73AP -> Mav16 (J121) telephony-only 4-byte text-fixup for iOS 17.7 (21H16)
+# Target: /usr/lib/libTelephonyUtilDynamic.dylib @ VA 0x1973f2508 (in dyld_shared_cache_arm64e.07, map VA 0x1927b8000)
+# Inside _TelephonyRadiosDetermineRadio impl (0x1973f1208), immediately after hardwareConfig store at 0x1973f2504:
+#   orig: cb0140f9  (0xf94001cb = ldr x11, [x14])
+#   repl: 0b050014  (0x1400050b = b 0x1973f3934 -> product=0x34 [J121], radio=3 [Mav16, chipID 0x009540e1], vendor=1 [Qualcomm])
+# Keeps MobileGestalt HWModelStr = D73AP (full iPhone 14 Pro desktop, audio, Safari, Dynamic Island),
+# while CommCenter / ABM / libTelephonyCapabilities take the exact Mav16 path verified on bb5.
+dyld_shared_cache_arm64e.07,4c3a508,cb0140f9,0b050014

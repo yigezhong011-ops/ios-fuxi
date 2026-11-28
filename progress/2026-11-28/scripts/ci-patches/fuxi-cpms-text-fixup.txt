@@ -1,0 +1,8 @@
+# fuxi CommCenter CPMSModule::initialize text-fixup (21H16 dyld_shared_cache_arm64e.21)
+# Format: <file name>,<hex file offset>,<original hex bytes (LE)>,<replacement hex bytes (LE)>
+# Target VA: 0x1c4302cb4 (subcache .21 base 0x1c1da8000, file offset 0x255acb4)
+# Original (201200b4 = 0xb4001220): cbz x0, #580  -> 0x1c4302ef8 (ABM ASSERT (fCPMSAgent) + brk #1)
+# Patched  (800600b4 = 0xb4000680): cbz x0, #208  -> 0x1c4302d84 (normal stack/shared_ptr cleanup + retab)
+# Effect: When fCPMSAgent == nil (no ApplePPM on SM8550), cleanly skips CPMS registration and returns
+#         with all 5 stack objects and x19 shared_ptr properly released (zero leaks, zero brk #1).
+dyld_shared_cache_arm64e.21,255acb4,201200b4,800600b4
