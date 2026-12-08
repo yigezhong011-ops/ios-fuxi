@@ -6,6 +6,7 @@
 - 我们的完整代码（可直接编译）：[yigezhong011-ops/unixnu-fuxi](https://github.com/yigezhong011-ops/unixnu-fuxi) 分支 [`ios27-stage8-unified`](https://github.com/yigezhong011-ops/unixnu-fuxi/tree/ios27-stage8-unified)，提交 `e5a088b`
 - 本目录：
   - [source/](source/)：相对上游新增或改过的全部文件（我们自己的成果），路径与仓库一致。
+  - [BASEBAND.md](BASEBAND.md)：基带全部代码的位置、每一步的结果、iOS 27 系统库扫描结论、下一步。
   - [HISTORY.md](HISTORY.md)：iOS 17 → iOS 27 的移植经过，按阶段排列。
   - [patches-pending/](patches-pending/)：已写好、还没合进主线的补丁。
   - [tools/](tools/)：USB 全自动测试脚本、看板监听脚本。
@@ -33,6 +34,8 @@
 | Apple ID / FairPlay、vmm-hide | 已集成 | stage6 合入，本页未逐项复测 |
 
 ## 基带进展
+
+详细说明见 [BASEBAND.md](BASEBAND.md)。
 
 1. **第 1 步（已通过实测）**
    - 设备树加入 `/baseband` 节点，属性值取自苹果 V57AP 原版设备树：`compatible = baseband,n41`，`baseband-chipset = mav25`。工作流同时修改上游 `devicetree.py`，让这个节点真正生成出来。
