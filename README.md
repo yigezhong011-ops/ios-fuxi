@@ -2,14 +2,16 @@
 
 在小米 13（fuxi，骁龙 8 Gen 2 / SM8550）上运行苹果系统的移植记录。
 
-**当前路线**（2026-11-28）：
+**当前路线**（2026-12-08）：**iOS 27.0.1（24A446）**，机型身份 iPhone 17（V57AP / iPhone18,3），跟随上游 [Mrioosts/UniXNU-fuxi](https://github.com/Mrioosts/UniXNU-fuxi)。全部成果、功能状态、基带进展见 **[ios27/README.md](ios27/README.md)**，移植经过见 [ios27/HISTORY.md](ios27/HISTORY.md)。
+
+**iOS 17 时期路线**（截至 2026-11-28，下面的表格都是这一时期的）：
 - 系统：UniXNU 加 iOS 17.7（21H16）。
 - 机型身份：iPhone 14 Pro（D73AP / iPhone15,2）。
 - 内核：我们自己的 CI（[pyhs5g27vr-hue/unixnu-ci](https://github.com/pyhs5g27vr-hue/unixnu-ci)）编译，底子是 Kerfand f0ae963 设备树，再加上我们的补丁。
 
 > 这是实验性移植，不是能日常放心用的系统。镜像里有苹果和第三方的二进制文件，所以不放进这个仓库。
 
-## 现在能用什么（2026-11-28 日常镜像 `eph1-daily-wdnd`）
+## iOS 17 时期能用什么（2026-11-28 日常镜像 `eph1-daily-wdnd`）
 
 | 功能 | 状态 | 说明 |
 | --- | --- | --- |
