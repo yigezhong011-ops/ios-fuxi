@@ -38,6 +38,30 @@
   - 隐藏之后（vmm-hide，CommCenter 看到的就是这样）：机型 V57，产品 166，基带型号 18，厂商 1（高通）。判断正常。
 - 结论：电话库对"哪家基带"的判断没有问题。卡点仍然是 iOS 27 的 ABM 从来没有打开我们发布的 AppleBaseband / AppleBasebandPCIControl 设备。
 
+### 晚上：照 iOS 26 的项目做"假启动"（Fake Boot）
+
+参考 [GIT-LINCC/nx789j-hakios-ios26](https://github.com/GIT-LINCC/nx789j-hakios-ios26)。它在 iOS 26 上已经打通了蜂窝网络，架构和我们一样。
+
+- 在本地虚拟机里只读反汇编 libBasebandManager，确认 ABM 的 BootModule 先问 `capabilities::abs::shouldBoot()`：
+  - 返回 true：走真正的启动流程（PBL / Sahara 下载固件）。我们的 modem 已经由内核启动过，这条路走不通，29 秒后报 `boot.mod TIMEOUT`。
+  - 返回 false：走苹果自带的 "Faking bootup" 路线，只等 AppleBasebandPCIControl 的 `bootstage` 变成 2（AMSS），然后直接走 QMI。
+- 我们的 iOS 27（24A446）里，`shouldBoot` 把结果缓存在 libTelephonyCapabilities 的一个可写字节里，前面还有一个 `__cxa_guard` 字节，指令序列和 iOS 26 一模一样。
+- 改动（unixnu-fuxi 分支 `ios27-daily-1210`，提交 `778c7fe`）：
+  1. 桥接层：AppleBasebandPCIControl 启动时发布 `bootstage = 2`；ABM 打开它之后，在 1、3、5 秒各发一次就绪消息 `0xe3ff8100`（24 字节）。
+  2. 内核注入名单加上 CommCenter。libFuxiAppleID 在 CommCenter 里严格核对这 7 条指令，对上了才把 `shouldBoot` 和 `shouldPanicOnBasebandReset` 的缓存字节改成 0，不改任何代码页。
+  3. fuxi-logdump 在开机 30 秒和 90 秒时，把注入结果打印到串口。
+- 全自动测试 cc2（`fuxi-cc=1`，300 秒后自动回 fastboot）：回 fastboot 正常。
+  - 桥接层那一半生效了：`bootstage 2` 已发布。但光靠它不够，仍然 `boot.mod TIMEOUT`。
+  - 假启动那一半**这轮没测到**：测试脚本 run-bb-ui.ps1 为了省参数长度，把 `fuxi-no-appleid-fix` 改名成了 `smp`。命令行里本来就有 `smp=1`，所以注入被整个关掉了，CommCenter 没被注入（注入日志 0 行）。
+  - 卡在苹果标志不是这次改动造成的：SpringBoard 主线程一直在等 CommCenter，上一轮 cc1 也是这样。
+- 明天：测基带时不改名 `smp`，保留注入，再测一轮，看会不会出现 "Faking bootup"。
+
+## 用户上机看到的问题（合并登录镜像 49ef510）
+
+- Wi-Fi 实际已经连上（拿到局域网地址，数据正常收发），但状态栏图标是半透明的。原因是连接由我们的驱动建立，苹果的 wifid 不知道，所以显示"未连接"。手动加入失败也是这个原因。
+- Apple ID 登录报"验证失败 / 未知错误"。中继只收到 1 次很小的签名请求，原因还没查清。
+- 打开 Safari 后整机卡死：串口在开机约 207 秒时一行打到一半就断了，没有 panic 记录，看门狗把手机拉回了 fastboot。卡死前锁屏壁纸的 WeatherPoster / AegirPoster 在反复崩溃。
+
 ## Apple ID（另一个会话负责）
 
 - 签名引擎 fuxi-fpengine 能加载 CoreADI 和 storeapi，在 127.0.0.1:6969 监听。
