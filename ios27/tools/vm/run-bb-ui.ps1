@@ -2,9 +2,10 @@
 # 启动参数只有 994 字节，用等长改写内核里的参数名腾空间：
 #   fuxi-no-appleid-fix -> smp（读到 smp=1，关 Apple ID 注入，省 22 字节）
 #   fuxi-tsim -> vsync（读到 120，触摸循环启动 120 s 后模拟解锁+翻页 90 s）
+#   -KeepAppleID（12-11）：不改名 smp，Apple ID 注入保持开（基带 Fake Boot 靠注入进 CommCenter）
 #   -NoCC：disable-jobs -> dj，加 dj=com.apple.CommCenter（关掉 CommCenter）
 param([Parameter(Mandatory)][string]$RunId, [Parameter(Mandatory)][string]$Tag, [Parameter(Mandatory)][string]$Name,
-      [switch]$NoCC, [string[]]$Extra = @(), [int]$AutoFb = 250, [string[]]$Rename = @(), [switch]$Bbfw, [switch]$KeepWifi, [switch]$Apps, [switch]$ShortAutoFb)
+      [switch]$NoCC, [string[]]$Extra = @(), [int]$AutoFb = 250, [string[]]$Rename = @(), [switch]$Bbfw, [switch]$KeepWifi, [switch]$Apps, [switch]$ShortAutoFb, [switch]$KeepAppleID, [int[]]$ShotAt = @())
 $ErrorActionPreference = 'Stop'
 $dir = "E:\DSH-Fuxi\ios27\stage8-unified-$Tag"; New-Item -ItemType Directory -Force $dir | Out-Null
 $imgName = "boot-$Tag-bb-$Name.img"
@@ -17,13 +18,13 @@ $argv = @('-I', '/mnt/e/DSH-Fuxi/tools/prep-boot-img.py', '--run-id', $RunId, '-
 if ($Bbfw) { $argv += @('--addon-file', 'etc/logdump/processes.txt=/mnt/e/DSH-Fuxi/ios27/claude/logdump-processes-baseband.txt'); foreach ($f in Get-ChildItem 'E:\DSH-Fuxi\fw-mav25\Mav25-trunc' -File) { $argv += "baseband-fw/standalone/Baseband/Mav25/$($f.Name)=/mnt/e/DSH-Fuxi/fw-mav25/Mav25-trunc/$($f.Name)" } }
 $prep = wsl -e python3 @argv 2>&1
 if (-not ($prep -match '6-POINT CHECK: PASS')) { $prep | Select-Object -Last 5; throw "prep failed: $Name" }
-$pairs = @('fuxi-no-appleid-fix=smp', $(if ($Apps) { 'fuxi-tsim=ts' } else { 'fuxi-tsim=vsync' })) + $(if ($NoCC) { @('disable-jobs=dj') } else { @() }) + $Rename
+$pairs = @($(if (-not $KeepAppleID) { 'fuxi-no-appleid-fix=smp' }), $(if ($Apps) { 'fuxi-tsim=ts' } else { 'fuxi-tsim=vsync' })) + $(if ($NoCC) { @('disable-jobs=dj') } else { @() }) + $Rename | Where-Object { $_ }
 wsl -e python3 -I /mnt/e/DSH-Fuxi/ios27/claude/patch-argname.py "/mnt/e/DSH-Fuxi/ios27/stage8-unified-$Tag/$imgName" @pairs
 if ($LASTEXITCODE) { throw "argname patch failed: $Name" }
 $fb = & 'E:\DSH-Fuxi\tools\platform-tools\fastboot.exe' devices
 if (-not ($fb -match 'fastboot')) { throw "phone not in fastboot, not testing $Name" }
 $log = "$dir\bb-$Name-$(Get-Date -Format HHmmss)-com.log"
-$r = & 'E:\DSH-Fuxi\ios27\claude\test-boot.ps1' -BootImage "$dir\$imgName" -LogPath $log -CaptureSeconds ($AutoFb + 20) -ReturnSeconds 120
+$r = & 'E:\DSH-Fuxi\ios27\claude\test-boot.ps1' -BootImage "$dir\$imgName" -LogPath $log -CaptureSeconds ($AutoFb + 20) -ReturnSeconds 120 -ShotAt $ShotAt
 $ok = ($r -join "`n") -match 'RESULT OK'
 $sb = (Select-String -Path $log -Pattern '\[fuxi-ui\] SpringBoard\[\d+\] fp=(\d+)MB' | Select-Object -Last 1)
 $fp = if ($sb) { $sb.Matches[0].Groups[1].Value } else { '?' }

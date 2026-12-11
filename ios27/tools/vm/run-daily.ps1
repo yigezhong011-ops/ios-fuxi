@@ -3,14 +3,14 @@
 # 全自动：afb（fuxi-auto-fb 等长改名）+ 看门狗（内核默认开，90 s 开机期限）+ 串口全程录；模拟触控开关应用模式 ts=1120
 #   （fuxi-tsim 等长改名为 ts，120 s 后点 dock 应用、上滑关闭，测首帧/停稳/最长停顿）。没回 fastboot 就报 ALERT。
 # Apple ID 注入保持开（不改名 fuxi-no-appleid-fix）。参数不够先去 bluetooth=1。
-param([Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$Name, [string[]]$Extra = @(), [int]$AutoFb = 330)
+param([Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$Name, [string[]]$Extra = @(), [int]$AutoFb = 330, [int[]]$ShotAt = @())
 $ErrorActionPreference = 'Stop'
 $dir = 'E:\DSH-Fuxi\ios27\stage8-unified-daily'; New-Item -ItemType Directory -Force $dir | Out-Null
 $imgName = "boot-daily-$Name.img"
 $src = '/mnt/' + ($Image.Substring(0,1).ToLower()) + ($Image.Substring(2) -replace '\\','/')
 $extraArgs = @('fuxi-modem=15', "afb=$AutoFb", 'ts=1120') + $Extra
 $argv = @('-I', '/mnt/e/DSH-Fuxi/tools/prep-boot-img.py', '--run-id', "local:$src", '--out-dir', '/mnt/e/DSH-Fuxi/ios27/stage8-unified-daily',
-    '--out-name', $imgName, '--tmp-tag', "daily-$Name", '--extra-args') + $extraArgs + @('--drop-args', 'bluetooth=1')
+    '--out-name', $imgName, '--tmp-tag', "daily-$Name", '--extra-args') + $extraArgs + @('--adt-udid2') + @('--drop-args', 'bluetooth=1')
 $prep = wsl -e python3 @argv 2>&1
 if (-not ($prep -match '6-POINT CHECK: PASS')) { $prep | Select-Object -Last 5; throw "prep failed: $Name" }
 $prep | Select-String 'boot-args' | Select-Object -Last 1
@@ -19,7 +19,7 @@ if ($LASTEXITCODE) { throw "argname patch failed: $Name" }
 $fb = & 'E:\DSH-Fuxi\tools\platform-tools\fastboot.exe' devices
 if (-not ($fb -match 'fastboot')) { throw "phone not in fastboot, not testing $Name" }
 $log = "$dir\daily-$Name-$(Get-Date -Format HHmmss)-com.log"
-$r = & 'E:\DSH-Fuxi\ios27\claude\test-boot.ps1' -BootImage "$dir\$imgName" -LogPath $log -CaptureSeconds ($AutoFb + 20) -ReturnSeconds 120
+$r = & 'E:\DSH-Fuxi\ios27\claude\test-boot.ps1' -BootImage "$dir\$imgName" -LogPath $log -CaptureSeconds ($AutoFb + 20) -ReturnSeconds 120 -ShotAt $ShotAt
 $ok = ($r -join "`n") -match 'RESULT OK'
 function Get-Count($p) { (Select-String -Path $log -Pattern $p | Measure-Object).Count }
 $sb = (Select-String -Path $log -Pattern '\[fuxi-ui\] SpringBoard\[\d+\] fp=(\d+)MB' | Select-Object -Last 1)

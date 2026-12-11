@@ -45,3 +45,4 @@ XNU 8796 加上 iPhone X 的 iOS 16.7 用户态，由 CPU 渲染，能进桌面�
 | [11-28](2026-11-28/README.md) | 静默卡死原因找到（GPU 动态调频），日常帧率 p50 85；基带注册上 DOCOMO 4G（UI 还不显示）；Wi-Fi/蜂窝入口回来；触摸保活、电量 10 秒刷新、CPU 调速器 |
 | [12-08](2026-12-08/README.md) | **iOS 27**：硬件看门狗 + 停摆检测 + 定时回 fastboot 实测有效；55 s 停摆锁定在不开基带时的 ADSP 加载；基带第 1 步通过，iOS 27 已删 Mav16，改走 Mav25；震动第 4 步 |
 | [12-10](2026-12-10/README.md) | **iOS 27**：合并镜像 ios27-daily-1210（流畅 + Apple ID + Wi-Fi + 基带进展）全自动测 5 轮全过；panic 后自动回 fastboot（bsd_init 起看门狗、90 s 开机期限）；基带：电话库判定高通正确，晚上照 hakios 做 Fake Boot（bootstage 2 + shouldBoot 置 0，778c7fe），注入半边待明天实测 |
+| [12-11](2026-12-11/README.md) | **iOS 27**：基带注册 440-20 后约 20 s 崩溃，主攻 IPA 初始化（SMMU 直通、0x21 握手、本地内存、GSI 已启用；硬件/资源配置待测）；流畅度 97 fps 暂定，朋友镜像参数实测掉到 19 fps 不搬 |
