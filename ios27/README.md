@@ -1,9 +1,9 @@
-# 小米 13 运行 iOS 27：成果总览（截至 2026-12-08）
+# 小米 13 运行 iOS 27：成果总览（截至 2026-12-12）
 
 小米 13（`fuxi`，骁龙 8 Gen 2 / SM8550）上运行 **iOS 27.0.1（24A446）**。系统按 iPhone 17（`iPhone18,3` / `V57AP`）的身份启动，基于 UniXNU 格式 2 设备仓库。
 
 - 上游设备仓库：[Mrioosts/UniXNU-fuxi](https://github.com/Mrioosts/UniXNU-fuxi)
-- 我们的完整代码（可直接编译）：[yigezhong011-ops/unixnu-fuxi](https://github.com/yigezhong011-ops/unixnu-fuxi) 分支 [`ios27-stage8-unified`](https://github.com/yigezhong011-ops/unixnu-fuxi/tree/ios27-stage8-unified)，提交 `e5a088b`
+- 我们的完整代码（可直接编译）：[yigezhong011-ops/unixnu-fuxi](https://github.com/yigezhong011-ops/unixnu-fuxi) 日常分支 [`ios27-daily-1210`](https://github.com/yigezhong011-ops/unixnu-fuxi/tree/ios27-daily-1210)（12-12 为 `9381df2`），上网试验分支 [`ios27-data-1212`](https://github.com/yigezhong011-ops/unixnu-fuxi/tree/ios27-data-1212)
 - 本目录：
   - [source/](source/)：相对上游新增或改过的全部文件（我们自己的成果），路径与仓库一致。
   - [BASEBAND.md](BASEBAND.md)：基带全部代码的位置、每一步的结果、iOS 27 系统库扫描结论、下一步。
@@ -11,29 +11,38 @@
   - [patches-pending/](patches-pending/)：已写好、还没合进主线的补丁。
   - [tools/](tools/)：USB 全自动测试脚本、看板监听脚本。
   - [notes/](notes/)：交接文档等工作记录。
-- 当天进度：[progress/2026-12-08](../progress/2026-12-08/README.md)
+- 当天进度：[progress/2026-12-12](../progress/2026-12-12/README.md)
 
 不上传的东西：启动镜像、苹果固件（Mav16 / Mav25 bbfw、CommCenter 等）、手机串口原始日志、令牌和设备序列号。
 
 ## 功能状态
 
-✅ 可用　⚠️ 部分可用　❌ 不可用　🔧 补丁已写、待实测
+✅ 可用　⚠️ 部分可用　❌ 不可用　🔧 补丁已写、待实测　❓ 还没测
 
 | 功能 | 状态 | 说明 |
-|---|---|---|
-| 启动、内核、8 核调度、调频、温控 | ✅ | 上游完成；我们在 stage6 合入 PR #177 温控和 CPU 调频 |
-| 显示（DPU 直出）、120 Hz、GPU Metal | ✅ | stage5 加入 120 Hz 锁定和唤醒加固 |
-| 触摸、物理按键、亮度 | ✅ | stage3j 起用原生 IOHIDEventService 按键 |
-| 存储：128 GB 持久化 Data 卷 | ✅ | 上游完成 |
-| Wi-Fi | ✅ | 开机约 41 s 自动连上并拿到 DHCP 地址（12-08 日志） |
-| 蓝牙 | ⚠️ | 能搜索、能连上耳机；**AirPods 开盖弹窗不出现**，正在排查 |
-| 音频（ADSP） | ⚠️ | 开基带时 ADSP 正常加载；不开基带时 ADSP 加载会让整机在 t≈55 s 停摆（见下文） |
-| 震动 | 🔧 | 第 3 步：有震动，但偏弱、有延迟、有拖尾；第 4 步（自动刹车、15 ms、去掉每次 2 ms 等待）已合入 `e5a088b`，待手感测试 |
-| 基带 / 蜂窝网络 | ⚠️ | 第 1 步已通过；ABM 还没开始调用桥接；第 2 步正在做（见下文） |
-| 硬件看门狗 + USB 全自动回 fastboot | ✅ | 12-08 实测：停摆后约 95 s 自动回到 fastboot；定时 `fuxi-auto-fb=150` 也正常 |
-| Apple ID / FairPlay、vmm-hide | 已集成 | stage6 合入，本页未逐项复测 |
+| --- | --- | --- |
+| 开机、内核、8 核调度、调频、温控 | ✅ | 合入上游 PR #177 温控和 CPU 调频；上游新的多传感器温控（ThermalLevel）待移植 |
+| 显示（DPU 直出）、120 Hz、GPU Metal | ✅ | 12-12 起 Adreno740 PR #37 真正进入镜像（以前被子模块更新还原了） |
+| 流畅度 | ⚠️ | 模拟点开应用 34 次平均约 91 fps；刚登录 Apple ID 后，首次 iCloud 同步加上备份进程崩溃循环会掉到 82～86 fps（备份进程已修，待实测） |
+| 触摸、物理按键、亮度 | ✅ | 原生 IOHIDEventService 按键 |
+| 存储：128 GB 持久化 Data 卷 | ✅ | |
+| Wi-Fi | ✅ | 日常镜像开机自动连接（测试镜像为了腾启动参数空间，关掉了自动连接） |
+| 蓝牙 | ⚠️ | 能搜索、能连耳机；AirPods 开盖弹窗不出现（12-08） |
+| 音频（ADSP） | ⚠️ | 开基带时正常；不开基带时加载会在 t≈55 s 让整机停摆（12-08） |
+| 震动 | 🔧 | 有震动但偏弱、有延迟、有拖尾；第 4 步已合入，待手感测试（12-08） |
+| 基带：注册、信号 | ✅ | 12-12：按主线补齐 IPA 硬件配置后不再崩溃，570 秒无崩溃，状态栏 5G 满格 |
+| 基带：收短信 | ✅ | 12-12 第一次收到短信 |
+| 基带：发短信、打电话 | ❓ | 还没测 |
+| 蜂窝数据（手机上网） | 🔧 | 网卡已接进系统网络栈（flowswitch）；IPA 数据通道在试验分支 `ios27-data-1212`，待测 |
+| Apple ID / iCloud 登录 | ✅ | 12-12 第一次登录成功；签名在手机本地生成，另需电脑上的签名中继在运行 |
+| App Store 下载 | ❌ | 显示"无法连接"；需要 sapd 和新编的 fuxi-fpengine，打包选项已加，镜像空间还不够 |
+| 硬件看门狗 + USB 全自动回 fastboot | ✅ | 停摆后自动回 fastboot，定时回 fastboot 也正常 |
 
 ## 基带进展
+
+**12-12 突破**：按 Linux 主线 `ipa_hardware_config` 和 `ipa_resource_config`（IPA v5.5）补齐 IPA 硬件配置（2f68413）后，基带回应了 AP 的 INIT_MODEM_DRIVER（0x21），之后不再崩溃，第一次收到短信。需要的启动参数：`sheng-ipa-fw=1 fuxi-ipa-hs=1 fuxi-ipa-smp2p=1 sheng-ipa-hw=1`（内核里改成短名 `sif`/`fih`/`isp`/`sih`）。经过见 [progress/2026-12-12](../progress/2026-12-12/README.md) 和 [progress/2026-12-11](../progress/2026-12-11/README.md)。
+
+下面是 12-08 时的记录，保留作历史：
 
 详细说明见 [BASEBAND.md](BASEBAND.md)。
 
