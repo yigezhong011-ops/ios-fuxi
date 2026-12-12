@@ -33,6 +33,13 @@ fi
 grep -q "'buttons', 'baseband'" "$f"
 git -C UniXNU/drivers/Adreno740 fetch -q --depth 1 origin fabdf173f4de125f4e5d09c961539658694e95f6
 git -C UniXNU/drivers/Adreno740 checkout -q --detach fabdf173f4de125f4e5d09c961539658694e95f6
+# 12-12: UniXNU's deps step (scripts/unixnu/feeds.py update_submodules) runs git submodule update, which puts the
+# clean Adreno740 checkout back on the gitlink a8a41de, so fabdf17 (PR #37) never reached a build. With ADRENO_PR37=1
+# the gitlink in UniXNU's index is moved too, so the update keeps fabdf17.
+if [ "${ADRENO_PR37:-0}" = 1 ]; then
+  git -C UniXNU update-index --cacheinfo 160000,fabdf173f4de125f4e5d09c961539658694e95f6,drivers/Adreno740
+  echo "Adreno740 gitlink -> $(git -C UniXNU ls-files -s drivers/Adreno740 | cut -c8-14) (ADRENO_PR37=1)"
+fi
 if [ ! -d uefi-fuxi/.git ]; then git clone -q --recurse-submodules https://github.com/Mrioosts/uefi-fuxi.git uefi-fuxi; fi
 git -C uefi-fuxi pull -q --ff-only && git -C uefi-fuxi submodule update -q --init --recursive
 if [ ! -d QcaBluetooth/.git ]; then git clone -q https://github.com/UniXNU/QcaBluetooth.git QcaBluetooth; fi

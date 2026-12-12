@@ -5,7 +5,7 @@
 #   -KeepAppleID（12-11）：不改名 smp，Apple ID 注入保持开（基带 Fake Boot 靠注入进 CommCenter）
 #   -NoCC：disable-jobs -> dj，加 dj=com.apple.CommCenter（关掉 CommCenter）
 param([Parameter(Mandatory)][string]$RunId, [Parameter(Mandatory)][string]$Tag, [Parameter(Mandatory)][string]$Name,
-      [switch]$NoCC, [string[]]$Extra = @(), [int]$AutoFb = 250, [string[]]$Rename = @(), [switch]$Bbfw, [switch]$KeepWifi, [switch]$Apps, [switch]$ShortAutoFb, [switch]$KeepAppleID, [int[]]$ShotAt = @(), [string[]]$Drop = @())
+      [switch]$NoCC, [string[]]$Extra = @(), [int]$AutoFb = 250, [string[]]$Rename = @(), [switch]$Bbfw, [switch]$KeepWifi, [switch]$Apps, [switch]$ShortAutoFb, [switch]$KeepAppleID, [int[]]$ShotAt = @(), [string[]]$Drop = @(), [string[]]$AddonRemove = @())
 $ErrorActionPreference = 'Stop'
 $dir = "E:\DSH-Fuxi\ios27\stage8-unified-$Tag"; New-Item -ItemType Directory -Force $dir | Out-Null
 $imgName = "boot-$Tag-bb-$Name.img"
@@ -15,6 +15,7 @@ $extraArgs = @('fuxi-modem=15', $(if ($ShortAutoFb) { "afb=$AutoFb" } else { "fu
 $argv = @('-I', '/mnt/e/DSH-Fuxi/tools/prep-boot-img.py', '--run-id', $RunId, '--out-dir', "/mnt/e/DSH-Fuxi/ios27/stage8-unified-$Tag",
     '--out-name', $imgName, '--tmp-tag', "$Tag-bb-$Name", '--extra-args') + $extraArgs + @('--drop-args', 'bluetooth=1') + $(if ($KeepWifi) { @() } else { @('wifi-aj=1') }) + $Drop
 # -Bbfw：Mav25 固件（苹果二进制，只在本地镜像里）挂到 /usr/standalone/firmware，外加 logdump 抓基带进程
+if ($AddonRemove) { $argv += @('--addon-remove') + $AddonRemove }   # 12-12: drop gpuaddon entries (libCoreFP.so filled the FAT)
 $argv += @('--adt-udid2')   # 12-11 Claude: ADT /product udid-version=2 (MobileGestalt UDID without waiting for IMEI)
 if ($Bbfw) { $argv += @('--addon-file', 'etc/logdump/processes.txt=/mnt/e/DSH-Fuxi/ios27/claude/logdump-processes-baseband.txt'); foreach ($f in Get-ChildItem 'E:\DSH-Fuxi\fw-mav25\Mav25-trunc' -File) { $argv += "baseband-fw/standalone/Baseband/Mav25/$($f.Name)=/mnt/e/DSH-Fuxi/fw-mav25/Mav25-trunc/$($f.Name)" } }
 $prep = wsl -e python3 @argv 2>&1

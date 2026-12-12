@@ -46,3 +46,4 @@ XNU 8796 加上 iPhone X 的 iOS 16.7 用户态，由 CPU 渲染，能进桌面�
 | [12-08](2026-12-08/README.md) | **iOS 27**：硬件看门狗 + 停摆检测 + 定时回 fastboot 实测有效；55 s 停摆锁定在不开基带时的 ADSP 加载；基带第 1 步通过，iOS 27 已删 Mav16，改走 Mav25；震动第 4 步 |
 | [12-10](2026-12-10/README.md) | **iOS 27**：合并镜像 ios27-daily-1210（流畅 + Apple ID + Wi-Fi + 基带进展）全自动测 5 轮全过；panic 后自动回 fastboot（bsd_init 起看门狗、90 s 开机期限）；基带：电话库判定高通正确，晚上照 hakios 做 Fake Boot（bootstage 2 + shouldBoot 置 0，778c7fe），注入半边待明天实测 |
 | [12-11](2026-12-11/README.md) | **iOS 27**：基带注册 440-20 后约 20 s 崩溃，主攻 IPA 初始化（SMMU 直通、0x21 握手、本地内存、GSI 已启用；硬件/资源配置待测）；流畅度 97 fps 暂定，朋友镜像参数实测掉到 19 fps 不搬 |
+| [12-12](2026-12-12/README.md) | **iOS 27**：基带按主线补齐 IPA 硬件配置（2f68413）后不再崩溃，第一次收到短信；Apple ID 第一次登录成功；Adreno740 PR #37 被子模块更新还原的问题已修；手机上网：pdp_ip 已接 flowswitch，GSI 数据环待测 |
