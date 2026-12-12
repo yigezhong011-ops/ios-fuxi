@@ -5,7 +5,7 @@
 #   -KeepAppleID（12-11）：不改名 smp，Apple ID 注入保持开（基带 Fake Boot 靠注入进 CommCenter）
 #   -NoCC：disable-jobs -> dj，加 dj=com.apple.CommCenter（关掉 CommCenter）
 param([Parameter(Mandatory)][string]$RunId, [Parameter(Mandatory)][string]$Tag, [Parameter(Mandatory)][string]$Name,
-      [switch]$NoCC, [string[]]$Extra = @(), [int]$AutoFb = 250, [string[]]$Rename = @(), [switch]$Bbfw, [switch]$KeepWifi, [switch]$Apps, [switch]$ShortAutoFb, [switch]$KeepAppleID, [int[]]$ShotAt = @(), [string[]]$Drop = @(), [string[]]$AddonRemove = @())
+      [switch]$NoCC, [string[]]$Extra = @(), [int]$AutoFb = 250, [string[]]$Rename = @(), [switch]$Bbfw, [switch]$KeepWifi, [switch]$Apps, [switch]$ShortAutoFb, [switch]$KeepAppleID, [int[]]$ShotAt = @(), [string[]]$Drop = @(), [string[]]$AddonRemove = @(), [switch]$NoTsim, [string]$LogdumpList = '/mnt/e/DSH-Fuxi/ios27/claude/logdump-processes-baseband.txt')
 $ErrorActionPreference = 'Stop'
 $dir = "E:\DSH-Fuxi\ios27\stage8-unified-$Tag"; New-Item -ItemType Directory -Force $dir | Out-Null
 $imgName = "boot-$Tag-bb-$Name.img"
@@ -17,10 +17,10 @@ $argv = @('-I', '/mnt/e/DSH-Fuxi/tools/prep-boot-img.py', '--run-id', $RunId, '-
 # -Bbfw：Mav25 固件（苹果二进制，只在本地镜像里）挂到 /usr/standalone/firmware，外加 logdump 抓基带进程
 if ($AddonRemove) { $argv += @('--addon-remove') + $AddonRemove }   # 12-12: drop gpuaddon entries (libCoreFP.so filled the FAT)
 $argv += @('--adt-udid2')   # 12-11 Claude: ADT /product udid-version=2 (MobileGestalt UDID without waiting for IMEI)
-if ($Bbfw) { $argv += @('--addon-file', 'etc/logdump/processes.txt=/mnt/e/DSH-Fuxi/ios27/claude/logdump-processes-baseband.txt'); foreach ($f in Get-ChildItem 'E:\DSH-Fuxi\fw-mav25\Mav25-trunc' -File) { $argv += "baseband-fw/standalone/Baseband/Mav25/$($f.Name)=/mnt/e/DSH-Fuxi/fw-mav25/Mav25-trunc/$($f.Name)" } }
-$prep = wsl -e python3 @argv 2>&1
+$argv += @('--addon-file', "etc/logdump/processes.txt=$LogdumpList"); if ($Bbfw) { foreach ($f in Get-ChildItem 'E:\DSH-Fuxi\fw-mav25\Mav25-trunc' -File) { $argv += "baseband-fw/standalone/Baseband/Mav25/$($f.Name)=/mnt/e/DSH-Fuxi/fw-mav25/Mav25-trunc/$($f.Name)" } }
+$ErrorActionPreference = 'Continue'; $prep = wsl -e python3 @argv 2>&1; $ErrorActionPreference = 'Stop'
 if (-not ($prep -match '6-POINT CHECK: PASS')) { $prep | Select-Object -Last 5; throw "prep failed: $Name" }
-$pairs = @($(if (-not $KeepAppleID) { 'fuxi-no-appleid-fix=smp' }), $(if ($Apps) { 'fuxi-tsim=ts' } else { 'fuxi-tsim=vsync' })) + $(if ($NoCC) { @('disable-jobs=dj') } else { @() }) + $Rename | Where-Object { $_ }
+$pairs = @($(if (-not $KeepAppleID) { 'fuxi-no-appleid-fix=smp' }), $(if ($NoTsim) { 'fuxi-tsim=nots' } elseif ($Apps) { 'fuxi-tsim=ts' } else { 'fuxi-tsim=vsync' })) + $(if ($NoCC) { @('disable-jobs=dj') } else { @() }) + $Rename | Where-Object { $_ }
 wsl -e python3 -I /mnt/e/DSH-Fuxi/ios27/claude/patch-argname.py "/mnt/e/DSH-Fuxi/ios27/stage8-unified-$Tag/$imgName" @pairs
 if ($LASTEXITCODE) { throw "argname patch failed: $Name" }
 $fb = & 'E:\DSH-Fuxi\tools\platform-tools\fastboot.exe' devices

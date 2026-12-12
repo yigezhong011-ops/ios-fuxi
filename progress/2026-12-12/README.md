@@ -13,6 +13,8 @@
 | Wi-Fi | 日常镜像开机自动连接正常。测试镜像为了腾启动参数空间，关掉了自动连接，所以测试时没有 Wi-Fi |
 | 流畅度 | 91 fps（merge2），比较稳定。登录 Apple ID 后，首次 iCloud 同步加上备份进程崩溃循环，会掉到 82～86 fps，原因已找到并修复 |
 | 手机上网 | 网卡已接进系统网络栈。数据通道修了第二轮，待测。测试卡在日本漫游，没开漫游流量 |
+| 手机上网（晚上） | 找到 CommCenter 不拨号的两处原因并做了二进制修补（555d2ea、006b4e7），第二处待测；新线索：运营商配置包没匹配上，APN 为 0 |
+| App Store（晚上） | 换上朋友的全套用户态文件后仍"无法连接"，已缩小到 SAP 签名被苹果判无效（Bad SAP signature）；剩三处配置差别待对齐 |
 
 ## 基带：IPA 硬件配置补齐后不再崩溃（2f68413）
 
@@ -87,3 +89,43 @@ App Store 显示"无法连接"。它需要 `sapd`、四个 SAP 资源文件，�
 
 - E 盘空间不够：删了 WSL 临时目录里 63 个旧测试的打包目录，Gemini 又清理了一批（E 盘可用空间升到大约 40 GB）。
 - 分工：Claude 负责基带、编译和测试手机；Gemini（Antigravity）负责分析日志、查上游、核对补丁，以及 Apple ID、Wi-Fi 和清理磁盘。
+
+## 晚上（20:00–00:10）
+
+### 手机上网：CommCenter 不拨号的原因（ios27-data-1212）
+
+- data9（62b7fa6，我们自己用 WDS 拨号 fwd=1）：WDS 0x20 成功拿到 handle，pdp_ip0 起来了，但 120 s 后被断开。结束原因是 verbose type 3 / code 2000，即 CM_CLIENT_END（客户端主动断，见 libqmi qmi-enums-wds.h），收发都是 0。CommCenter 自己从来没拨号。
+- CommCenter 日志：`activateConnection: context is not assigned` → `kDataNotSupported`。13.9 s 数据 iRat 事件因为 "Baseband is not even online" 被丢掉，14.7 s 基带才 online，之后只重发了 VoLTE。
+- 修补 1（555d2ea，board.toml text_fixups）：`CommCenter,8e1dc,68040034,1f2003d5`，handleiRatChanged 里的在线检查改成 nop。
+- cc1 实测（555d2ea）：基带注册 440-51、-97 dBm、不崩；这次 CommCenter 压根没发数据 iRat，只在 transport manager override 里重发 VoLTE，`checkActivateConnection activate=false`。
+- 修补 2（006b4e7）：`CommCenter,c8c63c,20040054,1f2003d5`。0x100c8c5a0 的 override 循环只重发 transport 有变化的 appType，把跳过分支改成 nop，所有类型都重发一遍。已编译，待测。
+- 更像根本原因的新线索：10.3 s `apply: 0 APN(s)`；13.3 s 开始匹配运营商配置包时 com.apple.carrier_2 没加载；13.8 s 数据观察者以 settings 为由全部注销。上游 docs/drivers/qcom-baseband.md 里 Coachz 能用 IPv4 上网，靠的是 bridge 发布 ICCID/IMSI 让 CommCenter 匹配运营商配置包，再加 CommCenter 数据闸门补丁。iOS 17 那处闸门（allowInternetInterfaceActivate）在 iOS 27 的 CommCenter 里已经不存在。
+
+### App Store：还是"无法连接"，但已经缩小到签名
+
+- as5（我们自己的 fpengine）：个性化请求 401；FairPlayIOKit 断言 `status == -22`。
+- 朋友的 round202 镜像能用（朋友确认能下载）。对比结果：启动参数里没有任何 App Store 相关参数；差别在用户态文件。
+- as7：换朋友的 fuxi-fpengine（redwood_anisetted，127.0.0.1:6969，拉起 sapd :8099）+ libCoreFP + 5b7212f1。仍无法连接：FairPlay 断言 35 次、401 共 7 次。主 bag 9 s 就加载成功，不是 bag 的问题。
+- as8：再换朋友的 libFuxiAppleID + libRedwoodStore（构建开关 FUXI_PREBUILT_APPLEID / FUXI_PREBUILT_REDWOOD，72a278d）。仍无法连接：`AMSErrorDomain 304 Mescal Failed Bad SAP signature`、314 媒体 token 编码失败。
+- sapd 本体和 sapd-home 资源两边完全相同。剩下三处差别（下一步全部照朋友的改）：
+  1. 朋友另有独立服务 org.unixnu.fuxi.sapd.plist（/usr/libexec/sapd，root，KeepAlive）；
+  2. 朋友的 fpengine plist 不带参数，我们的带 `--lib-dir` 等；
+  3. 我们重签 sapd 时加了自己的权限，朋友的只有 no-container 和 get-task-allow。
+- 坑：gpuaddon 超过 64 MiB（libCoreFP 8 MB + Mav25 基带固件）手机会停在 UniXNU 菜单，App Store 测试不挂 Mav25。
+
+### 流畅度：上游参数
+
+- 上游 0652072（12-07）文档了 GPU / 调度 / 温控启动参数。我们的内核有 `gpu-dcvs-display-top`、`gpu-dcvs-active-min`（朋友的没有），下一轮试 `gpu-dcvs-display-top=1 gpu-dcvs-active-min=6`。`edge-prime-cpu=7` 我们测过掉到 19 fps，不用。
+- 朋友镜像里的 `ca-triple-buffer` / `ca-free-wakeup` 没有任何程序读取，不用加。
+
+### 本晚提交（yigezhong011-ops/unixnu-fuxi）
+
+| 分支 | 提交 | 内容 |
+| --- | --- | --- |
+| ios27-data-1212 | 555d2ea | CommCenter 修补 1：数据 iRat 事件在基带 online 前也处理 |
+| ios27-data-1212 | 006b4e7 | CommCenter 修补 2：transport manager override 重发所有 appType |
+| ios27-daily-1210 | eb5f8e1 | 撤回 a7680d3（默认 anisette URL），Redwood 角色恢复 |
+| ios27-daily-1210 | 1fe671e | NSLog 诊断（FuxiAppleID dlopen、Redwood rw_log） |
+| ios27-daily-1210 | 72a278d | FUXI_PREBUILT_* 开关：本地测试时用预编译库替换（重签） |
+
+苹果和第三方二进制（基带固件、CommCenter、libCoreADI/libCoreFP/libstoreapi、sapd、朋友的文件）都只留在本地，不上传。
