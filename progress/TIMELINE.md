@@ -47,3 +47,4 @@ XNU 8796 加上 iPhone X 的 iOS 16.7 用户态，由 CPU 渲染，能进桌面�
 | [12-10](2026-12-10/README.md) | **iOS 27**：合并镜像 ios27-daily-1210（流畅 + Apple ID + Wi-Fi + 基带进展）全自动测 5 轮全过；panic 后自动回 fastboot（bsd_init 起看门狗、90 s 开机期限）；基带：电话库判定高通正确，晚上照 hakios 做 Fake Boot（bootstage 2 + shouldBoot 置 0，778c7fe），注入半边待明天实测 |
 | [12-11](2026-12-11/README.md) | **iOS 27**：基带注册 440-20 后约 20 s 崩溃，主攻 IPA 初始化（SMMU 直通、0x21 握手、本地内存、GSI 已启用；硬件/资源配置待测）；流畅度 97 fps 暂定，朋友镜像参数实测掉到 19 fps 不搬 |
 | [12-12](2026-12-12/README.md) | **iOS 27**：基带不崩、第一次收短信；Apple ID 第一次登录成功；PR #37 构建修复；晚上：CommCenter 不拨号两处二进制修补（555d2ea、006b4e7），App Store 缩小到 SAP 签名无效（朋友镜像可用，剩三处配置差别） |
+| [12-15](2026-12-15/README.md) | **iOS 27**：日常镜像 85 fps；原生 Metal 驱动第一次跑通（最好 79 fps，未超过旧驱动，不并入）；查清 Safari 固定停 0.46 s 与驱动无关；打开 Safari 偶发卡死未解决 |
