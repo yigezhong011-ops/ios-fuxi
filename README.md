@@ -2,7 +2,22 @@
 
 在小米 13（fuxi，骁龙 8 Gen 2 / SM8550）上运行苹果系统的移植记录。
 
-**当前路线**（2026-12-15）：**iOS 27.0.1（24A446）**，机型身份 iPhone 17（V57AP / iPhone18,3），跟随上游 [Mrioosts/UniXNU-fuxi](https://github.com/Mrioosts/UniXNU-fuxi)。全部成果、功能状态、基带进展见 **[ios27/README.md](ios27/README.md)**，移植经过见 [ios27/HISTORY.md](ios27/HISTORY.md)。
+**当前状态**（2026-12-16）：用户决定**回退 iOS 17**（21H16，D73AP）。iOS 27 的全部成果已归档，随时可以接着做。
+
+**iOS 27 路线**（12-05 至 12-16）：**iOS 27.0.1（24A446）**，机型身份 iPhone 17（V57AP / iPhone18,3），跟随上游 [Mrioosts/UniXNU-fuxi](https://github.com/Mrioosts/UniXNU-fuxi)。
+
+| 想看什么 | 去哪里 |
+| --- | --- |
+| 成果总览、功能状态、启动参数 | [ios27/README.md](ios27/README.md) |
+| 基带 | [ios27/BASEBAND.md](ios27/BASEBAND.md) |
+| 相机和震动 | [ios27/CAMERA-HAPTICS.md](ios27/CAMERA-HAPTICS.md) |
+| 原生 Metal 驱动改动和编译脚本 | [ios27/native-metal/](ios27/native-metal/) |
+| 本地编译脚本和补丁 | [ios27/local-build/](ios27/local-build/) |
+| 测试和抓日志工具 | [ios27/tools/](ios27/tools/) |
+| 改过的源码 | [ios27/source/](ios27/source/) |
+| 工作记录、逐轮结果 | [ios27/notes/](ios27/notes/)、[12-16 总结](progress/2026-12-16/README.md) |
+| 移植经过 | [ios27/HISTORY.md](ios27/HISTORY.md) |
+| 可直接编译的代码 | [unixnu-fuxi 的 ios27-fi-1216 分支](https://github.com/yigezhong011-ops/unixnu-fuxi/tree/ios27-fi-1216) |
 
 **iOS 17 时期路线**（截至 2026-11-28，下面的表格都是这一时期的）：
 - 系统：UniXNU 加 iOS 17.7（21H16）。
@@ -11,7 +26,7 @@
 
 > 这是实验性移植，不是能日常放心用的系统。镜像里有苹果和第三方的二进制文件，所以不放进这个仓库。
 
-## iOS 27 现在能用什么（截至 2026-12-15）
+## iOS 27 做到了什么（截至 2026-12-16，已归档）
 
 ✅ 可用　⚠️ 部分可用　❌ 不可用　🔧 补丁已写、待实测　❓ 还没测
 
@@ -19,15 +34,15 @@
 | --- | --- | --- |
 | 开机、内核、8 核调度、调频、温控 | ✅ | 12-15：关掉内核 UBSan，合入上游 12-15 驱动合集 |
 | 显示（DPU 直出）、120 Hz、GPU Metal | ✅ | 原生分辨率 1080×2400，全部直通上屏；Adreno740 PR #35/#37、GopFramebuffer PR #10/#16 已合入 |
-| 流畅度 | ⚠️ | 12-15 日常镜像：模拟开关应用 56 次平均 85 fps（同驱动的对比镜像上，动画进行中约 97 fps）；稳定 100～120 的目标还没达到，主要差在停顿。12-12 的 91 fps 测法不同，不能直接比 |
-| 原生 Metal 驱动（NativeMetal） | 🔧 | 12-15 第一次跑通，画面正常；最好 79 fps，还不如现用驱动，未并入日常镜像 |
-| 触摸、物理按键、亮度 | ✅ | 原生 IOHIDEventService 按键 |
+| 流畅度 | ⚠️ | 12-16 合并版（原生 Metal）：自动测试里画面在动时约 104 fps（两轮 103.8 / 104.7），晚到帧约 13%；还没到稳定 120，进 Today 页有约 130 ms 停顿。统计口径和 12-15 的 85 fps 不同，不能直接比 |
+| 原生 Metal 驱动（NativeMetal） | ✅ | 12-16 已并入合并版；我们的 5 个改动见 [native-metal/](ios27/native-metal/) |
+| 触摸、物理按键、亮度 | ✅ | 原生 IOHIDEventService 按键；12-16 原生驱动初版曾丢失亮度桥接，已补上代码 |
 | 存储：128 GB 持久化 Data 卷 | ✅ | |
-| Wi-Fi | ⚠️ | 能用，12-15 修好状态栏图标；12-15 的日常镜像开机不自动连接，要手动连 |
-| 浏览器 Safari | ⚠️ | 打开时偶发整机卡死，原因未知，12-16 起排查；每次恢复固定停约 0.46 s，新旧显卡驱动都有 |
+| Wi-Fi | ⚠️ | 能用，12-15 修好状态栏图标；开机不一定自动连接，可能要手动连 |
+| 浏览器 Safari | ⚠️ | 12-15 打开时偶发整机卡死，原因没有查清 |
 | 蓝牙 | ⚠️ | 能搜索、能连耳机；AirPods 开盖弹窗不出现（12-08 的结果，之后没再测） |
-| 音频（ADSP） | ⚠️ | 12-08：开基带时正常，不开基带时加载会让整机停摆；12-09 起先用 `adsp=1` 绕开 |
-| 震动 | 🔧 | 有震动但偏弱、有延迟、有拖尾；第 4 步已合入，待手感测试（12-08 的结果，之后没再测） |
+| 音频（ADSP） | ✅ | 12-16 用户确认有声音；代码标签 `sound-ok-20261216` |
+| 震动 | ⚠️ | 12-16 按 PM8550B 重做，驱动能就绪；有几轮日志没看到播放记录，原因未查清，手感未定稿，见 [CAMERA-HAPTICS.md](ios27/CAMERA-HAPTICS.md) |
 | 基带：注册、信号 | ✅ | 12-12 起按主线补齐 IPA 配置；12-15 多轮测试里只有一轮基带崩溃，之后没再出现 |
 | 基带：收短信 | ✅ | 12-12 第一次收到短信 |
 | 基带：发短信 | ❓ | 还没测 |
@@ -35,10 +50,11 @@
 | 蜂窝数据（手机上网） | ⚠️ | 12-13 第一次拿到 IPv4；12-15 双向收发都通（收 9690 包、发 7102 包），还没做长时间稳定性测试 |
 | Apple ID / iCloud 登录 | ✅ | 12-12 第一次登录成功；需要电脑上的签名中继在运行 |
 | App Store | ❌ | 12-15 修好打开就闪退；目前显示“无法连接”，初步定位为手机上的 DNS 查询没有应答 |
-| 相机、视频硬解、Face ID | ❓ | iOS 27 上我们还没有测试记录 |
-| 硬件看门狗 + USB 全自动回 fastboot | ✅ | 停摆后自动回 fastboot，定时回 fastboot 也正常；12-15 晚上的测试每轮都正常返回 |
+| 相机 | ❌ | 12-16 图标能打开，**预览是黑的**；三路供电和传感器地址有应答，相机服务还没跑起来，见 [CAMERA-HAPTICS.md](ios27/CAMERA-HAPTICS.md) |
+| 视频硬解、Face ID | ❓ | iOS 27 上我们还没有测试记录 |
+| 硬件看门狗 + USB 全自动回 fastboot | ✅ | 停摆后自动回 fastboot，定时回和 USB 命令回也正常 |
 
-当天进度见 [progress/2026-12-15](progress/2026-12-15/README.md)。详细成果、基带进展、启动参数见 **[ios27/README.md](ios27/README.md)**。
+当天进度见 [progress/2026-12-16](progress/2026-12-16/README.md)。详细成果、基带进展、启动参数见 **[ios27/README.md](ios27/README.md)**。
 
 ## iOS 17 时期能用什么（2026-11-28 日常镜像 `eph1-daily-wdnd`）
 
