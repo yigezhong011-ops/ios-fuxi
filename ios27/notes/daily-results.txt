@@ -1,0 +1,8 @@
+﻿12-10 17:20 daily-d1：开关应用 34 次 首帧均 233 ms 停稳均 1241 ms 最长停顿 331 ms 卡顿>100ms 12 次；SpringBoard 109MB，串口到 t=305s，注入行 6，fpengine 行 6，Wi-Fi 行 63，崩溃类行 10，基带 []，回 fastboot OK | daily-d1-171431-com.log
+12-10 17:50 daily-d2：开关应用 34 次 首帧均 226 ms 停稳均 1240 ms 最长停顿 292 ms 卡顿>100ms 11 次；SpringBoard 110MB，串口到 t=305s，注入行 6，fpengine 行 6，Wi-Fi 行 63，崩溃类行 68，基带 []，回 fastboot OK | daily-d2-174457-com.log
+12-10 18:21 daily-d3：开关应用 34 次 首帧均 226 ms 停稳均 1246 ms 最长停顿 169 ms 卡顿>100ms 14 次；SpringBoard 106MB，串口到 t=305s，注入行 6，fpengine 行 6，Wi-Fi 行 63，崩溃类行 10，基带 []，回 fastboot OK | daily-d3-181503-com.log
+12-10 18:55 daily-d4：开关应用 34 次 首帧均 237 ms 停稳均 1238 ms 最长停顿 266 ms 卡顿>100ms 14 次；SpringBoard 109MB，串口到 t=305s，注入行 6，fpengine 行 7，Wi-Fi 行 62，崩溃类行 12，基带 []，回 fastboot OK | daily-d4-184921-com.log
+12-10 19:22 daily-d5：开关应用 34 次 首帧均 168 ms 停稳均 1239 ms 最长停顿 401 ms 卡顿>100ms 17 次；SpringBoard 110MB，串口到 t=305s，注入行 6，fpengine 行 7，Wi-Fi 行 63，崩溃类行 10，基带 []，回 fastboot OK | daily-d5-191659-com.log
+12-11 09:16 daily-m1：开关应用 30 次 首帧均 157 ms 停稳均 1332 ms 最长停顿 306 ms 卡顿>100ms 19 次；SpringBoard 111MB，串口到 t=185s，注入行 6，fpengine 行 7，Wi-Fi 行 37，崩溃类行 12，基带 []，回 fastboot OK | daily-m1-091149-com.log
+12-11 15:20 daily-st2：开关应用 30 次 首帧均 166 ms 停稳均 1344 ms 最长停顿 617 ms 卡顿>100ms 17 次；SpringBoard 98MB，串口到 t=155s，注入行 6，fpengine 行 7，Wi-Fi 行 37，崩溃类行 13，基带 []，回 fastboot OK | daily-st2-151541-com.log
+12-11 16:07 daily-st3：开关应用 22 次 首帧均 103 ms 停稳均 975 ms 最长停顿 362 ms 卡顿>100ms 10 次；SpringBoard 98MB，串口到 t=155s，注入行 6，fpengine 行 7，Wi-Fi 行 33，崩溃类行 14，基带 []，回 fastboot OK | daily-st3-160336-com.log

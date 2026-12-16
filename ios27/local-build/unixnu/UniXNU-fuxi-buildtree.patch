@@ -1,0 +1,42 @@
+diff --git a/configs/fuxi_defconfig b/configs/fuxi_defconfig
+index f8ee535..b09a35e 100644
+--- a/configs/fuxi_defconfig
++++ b/configs/fuxi_defconfig
+@@ -23,6 +23,6 @@ CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+ CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+ CONFIG_XNU_OWNER_DATA_MOUNT=y
+ CONFIG_XNU_NATIVE_RAM_BLOCK=y
+-CONFIG_XNU_OWNER_DATA_VOLUME_UUID="EACD3299-CEC2-4BA0-8030-1A32F8C3E59C"
++CONFIG_XNU_OWNER_DATA_VOLUME_UUID="F44B43D1-AB55-4F1F-BD3C-45EEF24A77C3"
+ CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
+ CONFIG_XNU_NATIVE_ADRENO=y
+diff --git a/os-profiles/ios-27.0.1-24A446-v57ap/configs/ios.config b/os-profiles/ios-27.0.1-24A446-v57ap/configs/ios.config
+index 7bd055a..35b37c7 100644
+--- a/os-profiles/ios-27.0.1-24A446-v57ap/configs/ios.config
++++ b/os-profiles/ios-27.0.1-24A446-v57ap/configs/ios.config
+@@ -1,2 +1,3 @@
+ CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
+ CONFIG_XNU_NATIVE_CS_HASH_CACHE=y
++CONFIG_XNU_UBSAN_MINIMAL_RUNTIME="DEBUG"
+diff --git a/os-profiles/ios-27.0.1-24A446-v57ap/patches/xnu/series b/os-profiles/ios-27.0.1-24A446-v57ap/patches/xnu/series
+index 9acf0c6..5eb7144 100644
+--- a/os-profiles/ios-27.0.1-24A446-v57ap/patches/xnu/series
++++ b/os-profiles/ios-27.0.1-24A446-v57ap/patches/xnu/series
+@@ -4,3 +4,4 @@ arch:../../../patches/xnu-12377/zzz-boot-progress.patch
+ arch:../../../patches/xnu-12377/darwin26-syscalls.patch
+ arch:../../../patches/xnu-12377/darwin26-kpi.patch
+ arch:../../../patches/xnu-12377/darwin26-shared-region.patch
++../xnu-12377/ios-ubsan-off.patch
+diff --git a/unixnu.lock b/unixnu.lock
+index 2019ec4..89dee20 100644
+--- a/unixnu.lock
++++ b/unixnu.lock
+@@ -1,5 +1,8 @@
+ # Resolved git sources, written by "unixnu fetch". Local sources are never recorded.
+ 
++[source."Ath12kWifi"]
++commit = "61c3fac122ccfdc54c4adc70eae93c545918928c"
++
+ [source."AvailabilityVersions"]
+ commit = "149b1777f3e8c2133042d8e188f72e3adf6a7110"
+ 

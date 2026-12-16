@@ -1,0 +1,26 @@
+From 39220042496e2d5478a07a6229223a32410ecfd0 Mon Sep 17 00:00:00 2001
+From: Claude <claude@local>
+Date: Tue, 8 Dec 2026 16:27:33 +0900
+Subject: [PATCH] usb debug: run the worker at priority 92 so EP0 control
+ requests are served under load
+
+---
+ patches/xnu/fuxi-qcom-usb-debug.patch | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/patches/xnu/fuxi-qcom-usb-debug.patch b/patches/xnu/fuxi-qcom-usb-debug.patch
+index bdc983e..a0ac583 100644
+--- a/patches/xnu/fuxi-qcom-usb-debug.patch
++++ b/patches/xnu/fuxi-qcom-usb-debug.patch
+@@ -243,7 +243,7 @@ index 0c9cfd9..dd49fc8 100644
+ +	    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+ +		return;
+ +	}
+-+	result = kernel_thread_start(qcom_usb_worker, NULL, &thread);
+++	result = kernel_thread_start_priority(qcom_usb_worker, NULL, 92 /* BASEPRI_PREEMPT: EP0 must be served */, &thread);
+ +	qcom_usb_worker_start_result = result;
+ +	if (result == KERN_SUCCESS) {
+ +		thread_deallocate(thread);
+-- 
+2.53.0
+

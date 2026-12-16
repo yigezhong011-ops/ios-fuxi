@@ -1,0 +1,162 @@
+From 6500f940efef54ee5432e9578f1ba7fe9d198f16 Mon Sep 17 00:00:00 2001
+From: root <root@LAPTOP-3G74F2B6.localdomain>
+Date: Tue, 8 Dec 2026 13:10:57 +0900
+Subject: [PATCH 1/2] modem: WC-safe volatile copy + 16 KiB page cap in
+ FuxiModemFirmware partitionRead (Stage 3H pattern; buildMetadata hung on
+ memcpy into the low metadata window)
+
+---
+ package/FuxiModemFirmware.c | 36 +++++++++++++++++++++++++++++++-----
+ 1 file changed, 31 insertions(+), 5 deletions(-)
+
+diff --git a/package/FuxiModemFirmware.c b/package/FuxiModemFirmware.c
+index ec4b197..0438ffc 100644
+--- a/package/FuxiModemFirmware.c
++++ b/package/FuxiModemFirmware.c
+@@ -53,10 +53,19 @@ static int partitionRead(void *context, uint64_t offset, void *to, size_t length
+         const uint64_t lba = offset / 4096;
+         const size_t within = (size_t)(offset % 4096);
+         if (!within && length >= 4096) {
+-            const uint32_t n = length / 4096 > 256 ? 256 : (uint32_t)(length / 4096);
+-            if (!native_ufs_part_read(p->lun, p->first + lba, n, out)) return EIO;
+-            out += (size_t)n * 4096; offset += (uint64_t)n * 4096; length -= (size_t)n * 4096;
+-            continue;
++            /* fuxi 2026-12-08, ported from FuxiAdspFirmware.cpp (Stage 3H d243a19): stay within a single
++             * 16 KiB physical page (<= 4 blocks) so native_ufs_part_read never crosses non-contiguous
++             * page boundaries. */
++            const size_t pageRem = 16384u - ((uintptr_t)out & 16383u);
++            const uint32_t maxPageBlocks = (uint32_t)(pageRem / 4096u);
++            if (maxPageBlocks > 0) {
++                uint32_t n = (uint32_t)(length / 4096u);
++                if (n > maxPageBlocks) n = maxPageBlocks;
++                if (n > 4u) n = 4u;
++                if (!native_ufs_part_read(p->lun, p->first + lba, n, out)) return EIO;
++                out += (size_t)n * 4096; offset += (uint64_t)n * 4096; length -= (size_t)n * 4096;
++                continue;
++            }
+         }
+         if (p->cached != lba) {
+             p->cached = UINT64_MAX;
+@@ -64,7 +73,24 @@ static int partitionRead(void *context, uint64_t offset, void *to, size_t length
+             p->cached = lba;
+         }
+         const size_t take = 4096 - within < length ? 4096 - within : length;
+-        memcpy(out, p->block + within, take);
++        /* fuxi 2026-12-08, ported from AdspProbe.cpp (Stage 3H d243a19): a volatile, aligned copy instead of
++         * memcpy. The destination can be the modem's low metadata window, an IODeviceMemory mapping made
++         * write-combined (FuxiModemProbe.cpp mapLowMeta); memcpy into such a mapping hangs the calling thread
++         * on iOS 27 (the ADSP load stopped at "first read OK, memcpy" the same way), and Stage 7 v2 stopped
++         * right after "the low metadata window is 81480000", inside buildMetadata, whose hash copy lands at
++         * window + 148, unaligned. */
++        {
++            volatile uint8_t *dst8 = out;
++            const uint8_t *src8 = p->block + within;
++            size_t rem = take;
++            while (rem && (((uintptr_t)dst8 & 7u) || ((uintptr_t)src8 & 7u))) { *dst8++ = *src8++; --rem; }
++            volatile uint64_t *dst64 = (volatile uint64_t *)dst8;
++            const uint64_t *src64 = (const uint64_t *)src8;
++            while (rem >= 8) { *dst64++ = *src64++; rem -= 8; }
++            dst8 = (volatile uint8_t *)dst64;
++            src8 = (const uint8_t *)src64;
++            while (rem--) *dst8++ = *src8++;
++        }
+         out += take; offset += take; length -= take;
+     }
+     return 0;
+-- 
+2.53.0
+
+
+From f4cee16383dd8ca7f35dffb0960a5979587694ab Mon Sep 17 00:00:00 2001
+From: root <root@LAPTOP-3G74F2B6.localdomain>
+Date: Tue, 8 Dec 2026 13:12:07 +0900
+Subject: [PATCH 2/2] modem: wcCopy/wcZero for write-combined windows in
+ FuxiModemProbe (loadSegments, fixed-first, diag metadata; AdspProbe Stage 3H
+ / round 21 pattern)
+
+---
+ package/FuxiModemProbe.cpp | 37 ++++++++++++++++++++++++++++++++-----
+ 1 file changed, 32 insertions(+), 5 deletions(-)
+
+diff --git a/package/FuxiModemProbe.cpp b/package/FuxiModemProbe.cpp
+index c33806c..baa870d 100644
+--- a/package/FuxiModemProbe.cpp
++++ b/package/FuxiModemProbe.cpp
+@@ -399,6 +399,33 @@ void cleanToPoc(const void *start, size_t length)
+     __asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
++/* fuxi 2026-12-08: copies and clears for write-combined windows (the low metadata window, the carveouts),
++ * ported from AdspProbe.cpp (Stage 3H d243a19 wc-copy, round 21 zero). On iOS 27 memcpy into such a mapping
++ * hangs the thread (the ADSP load stopped at "first read OK, memcpy"; Stage 7 v2's modem thread stopped in
++ * buildMetadata the same way), and bzero uses DC ZVA, which a device/write-combine mapping does not take. */
++void wcCopy(volatile uint8_t *to, const uint8_t *from, size_t length)
++{
++    volatile uint8_t *dst8 = to;
++    const uint8_t *src8 = from;
++    size_t rem = length;
++    while (rem && ((reinterpret_cast<uintptr_t>(dst8) & 7u) || (reinterpret_cast<uintptr_t>(src8) & 7u))) { *dst8++ = *src8++; --rem; }
++    volatile uint64_t *dst64 = reinterpret_cast<volatile uint64_t *>(dst8);
++    const uint64_t *src64 = reinterpret_cast<const uint64_t *>(src8);
++    while (rem >= 8) { *dst64++ = *src64++; rem -= 8; }
++    dst8 = reinterpret_cast<volatile uint8_t *>(dst64);
++    src8 = reinterpret_cast<const uint8_t *>(src64);
++    while (rem--) *dst8++ = *src8++;
++}
++
++void wcZero(volatile uint8_t *to, uint64_t length)
++{
++    volatile uint8_t *z = to;
++    uint64_t left = length;
++    for (; left && (reinterpret_cast<uintptr_t>(z) & 7); --left) *z++ = 0;
++    for (; left >= 8; left -= 8, z += 8) *reinterpret_cast<volatile uint64_t *>(z) = 0;
++    for (; left; --left) *z++ = 0;
++}
++
+ /* ---- windows and registers ---- */
+ 
+ bool mapWindow(Window &window, uint64_t base, uint64_t size, IOOptionBits cache = kIOMapInhibitCache)
+@@ -863,11 +890,11 @@ int loadSegments(Image &image, uint64_t base, uint64_t region_size)
+                 rc = -5;
+                 break;
+             }
+-            memcpy(to + done, bounce, chunk);
++            wcCopy(to + done, bounce, chunk);
+             done += chunk;
+         }
+         if (!rc && segment.memory_size > segment.file_size)
+-            bzero(to + segment.file_size, static_cast<size_t>(segment.memory_size - segment.file_size));
++            wcZero(to + segment.file_size, segment.memory_size - segment.file_size);
+         if (!rc) ++gOwner.loaded_segments;
+     }
+     __asm__ volatile("dsb sy" ::: "memory");
+@@ -2246,7 +2273,7 @@ int pasPacked()
+         /* The packed metadata goes to the secure world, in a buffer of its own. */
+         if (allocDiagnosticMeta(blob, bytes)) {
+             uint8_t *va = const_cast<uint8_t *>(blob.meta.va);
+-            memcpy(va, packed, static_cast<size_t>(bytes));
++            wcCopy(va, packed, static_cast<size_t>(bytes));
+             cleanToPoc(va, static_cast<size_t>(bytes));
+             const uint64_t phys = blob.meta.phys;
+             const uint32_t id = image ? 36u : fuxi_modem_pas_id(FuxiModemPasImageDtb);
+@@ -2475,7 +2502,7 @@ int slotPas()
+             continue;
+         }
+         uint8_t *target = const_cast<uint8_t *>(slot_image.meta.va);
+-        memcpy(target, va, static_cast<size_t>(bytes));
++        wcCopy(target, va, static_cast<size_t>(bytes));
+         cleanToPoc(target, static_cast<size_t>(bytes));
+         const uint64_t phys = slot_image.meta.phys;
+         const uint32_t id = fuxi_modem_pas_id(FuxiModemPasImageDtb);
+@@ -2587,7 +2614,7 @@ int pasFixedFirst()
+             const size_t chunk = segment.file_size - done < kImageChunk ? static_cast<size_t>(segment.file_size - done)
+                                                                          : kImageChunk;
+             if (fuxi_adsp_fw_read(blob.file, segment.file_offset + done, bounce, chunk)) break;
+-            memcpy(to + done, bounce, chunk);
++            wcCopy(to + done, bounce, chunk);
+             done += chunk;
+         }
+         written += segment.file_size;
+-- 
+2.53.0
+

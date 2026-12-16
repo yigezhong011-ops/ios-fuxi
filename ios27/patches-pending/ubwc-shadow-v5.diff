@@ -1,0 +1,529 @@
+diff -ru NativeMetal-k2/cpp/pm4-a740/src/emitter.cpp NativeMetal-u/cpp/pm4-a740/src/emitter.cpp
+--- NativeMetal-k2/cpp/pm4-a740/src/emitter.cpp	2026-12-16 08:19:31
++++ NativeMetal-u/cpp/pm4-a740/src/emitter.cpp	2026-12-16 11:50:49
+@@ -4311,7 +4311,10 @@
+                                 limits.chip_id == NM_ADRENO740_CHIP_ID && gmem_active_tiles > 1u && pass_draw_count <= 96u &&
+                                 rp.color_count == 1u && !rp.has_depth_stencil &&
+                                 (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+-                                rp.colors[0].va != 0ULL && rp.colors[0].layout == NM_LAYOUT_LINEAR &&
++                                rp.colors[0].va != 0ULL &&
++                                // 12-16: also the compressed shadow of the scanout surface (full-screen only), same passes
++                                (rp.colors[0].layout == NM_LAYOUT_LINEAR ||
++                                 (rp.colors[0].layout == NM_LAYOUT_UBWC_4 && rp.colors[0].width == 1125u && rp.colors[0].height == 2496u)) &&
+                                 rp.colors[0].load_action == NM_LOAD_ACTION_LOAD &&
+                                 rp.colors[0].store_action == NM_STORE_ACTION_STORE) {
+                                 fb_fetch_pre_vsc_demote = true;
+--- NativeMetal-k2/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-15 20:27:01
++++ NativeMetal-u/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-16 11:58:16
+@@ -1726,11 +1726,92 @@
+ // BO_UNMAP churn while keeping `import rw` unpinned at refCount==0 so kernel `publishMapped()`
+ // never grows, and holding CFRetain(iosurface) strictly until confirmed kernel BO_FREE to prevent
+ // IOSurfaceID/VA recycling and int-233/234 vm_deallocate hangs without touching IOSurfaceIsInUse).
++// One format, as the per-pass timing report used: it is what reaches the cable through fuxi-logdump.
++static void fuxi_ub_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++static void fuxi_ub_log(const char *fmt, ...) {
++    char msg[256]; va_list ap; va_start(ap, fmt); vsnprintf(msg, sizeof msg, fmt, ap); va_end(ap);
++    os_log_error(OS_LOG_DEFAULT, "Fuxi-nm %{public}.*s", (int)strlen(msg), msg);
++}
++// nmcpu=1 (render server, log runs): where the frame's CPU time goes. Encode = first render encoder -> commit, commit = the driver's
++// commit call; wall against thread CPU time separates work from waiting. One line every 5 s.
++static BOOL fuxi_cpu_stat_on(void) {
++    static BOOL on; static dispatch_once_t once;
++    dispatch_once(&once, ^{const char *e = getenv("FUXI_NM_CPU"); on = e && e[0] == '1';});
++    return on;
++}
++static void fuxi_cpu_stat_add(uint64_t w0, uint64_t w1, uint64_t w2, uint64_t c0, uint64_t c1, uint64_t c2) {
++    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
++    static uint64_t n, ew, ec, cw, cc, emax, emaxc, cmax, e4, e4w, e4c, c1ms, start, lastEnd, gapN, gapSum;
++    const uint64_t e = w1 - w0, ecpu = c1 >= c0 ? c1 - c0 : 0, c = w2 - w1, ccpu = c2 - c1;
++    char line[240]; BOOL out = NO;
++    os_unfair_lock_lock(&lock);
++    if (!start) start = w2;
++    ++n; ew += e; ec += ecpu; cw += c; cc += ccpu;
++    if (e > emax) {emax = e; emaxc = ecpu;}
++    if (c > cmax) cmax = c;
++    if (e >= 4000000) {++e4; e4w += e; e4c += ecpu;}
++    if (c >= 1000000) ++c1ms;
++    if (lastEnd && w0 > lastEnd && w0 - lastEnd < 50000000) {++gapN; gapSum += w0 - lastEnd;}
++    lastEnd = w2;
++    if (w2 - start >= 5000000000ull) {
++        snprintf(line, sizeof line, "cpu n=%llu enc %llu/%llu us max %llu/%llu >=4ms %llu (%llu/%llu) commit %llu/%llu us max %llu >=1ms %llu gap %llu us",
++                 n, ew / n / 1000, ec / n / 1000, emax / 1000, emaxc / 1000, e4, e4 ? e4w / e4 / 1000 : 0, e4 ? e4c / e4 / 1000 : 0,
++                 cw / n / 1000, cc / n / 1000, cmax / 1000, c1ms, gapN ? gapSum / gapN / 1000 : 0);
++        out = YES; n = ew = ec = cw = cc = emax = emaxc = cmax = e4 = e4w = e4c = c1ms = gapN = gapSum = 0; start = w2;
++    }
++    os_unfair_lock_unlock(&lock);
++    if (out) fuxi_ub_log("%s", line);
++}
++static inline BOOL nm_v2_scanout_ubwc_shadow_enabled(void) {
++    static BOOL sEnabled = NO;
++    static dispatch_once_t sOnce;
++    dispatch_once(&sOnce, ^{
++        const char *e = getenv("NM_SCANOUT_UBWC_SHADOW");
++        if (e && e[0] != '\0' && e[0] != '0') {
++            const char *prog = getprogname();
++            sEnabled = (prog != nullptr && strcmp(prog, "backboardd") == 0);
++        }
++    });
++    return sEnabled;
++}
++static os_unfair_lock g_nm_ubwc_shadow_lock = OS_UNFAIR_LOCK_INIT;
++static std::atomic<uint32_t> g_nm_ubwc_shadow_active{0u};
++static std::atomic<uint64_t> g_nm_ubwc_shadow_hits{0ULL};
++static std::atomic<uint64_t> g_nm_ubwc_shadow_seeds{0ULL};
++static std::atomic<uint64_t> g_nm_ubwc_shadow_copybacks{0ULL};
++static std::atomic<uint64_t> g_nm_ubwc_shadow_fallbacks{0ULL};
++static std::atomic<uint64_t> g_nm_ubwc_shadow_last_log_ns{0ULL};
++static constexpr uint32_t kNMV2ScanoutUbwcShadowMaxActive = 6u;
++
++static inline void nm_v2_ubwc_shadow_maybe_log(void) {
++    if (!nm_v2_scanout_ubwc_shadow_enabled()) return;
++    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    uint64_t prevNs = g_nm_ubwc_shadow_last_log_ns.load(std::memory_order_relaxed);
++    if (prevNs != 0ULL && nowNs - prevNs < 5000000000ULL) return;
++    if (!g_nm_ubwc_shadow_last_log_ns.compare_exchange_strong(prevNs, nowNs, std::memory_order_relaxed)) return;
++    const uint32_t act = g_nm_ubwc_shadow_active.load(std::memory_order_relaxed);
++    const uint64_t h = g_nm_ubwc_shadow_hits.load(std::memory_order_relaxed);
++    const uint64_t sd = g_nm_ubwc_shadow_seeds.load(std::memory_order_relaxed);
++    const uint64_t cb = g_nm_ubwc_shadow_copybacks.load(std::memory_order_relaxed);
++    const uint64_t fb = g_nm_ubwc_shadow_fallbacks.load(std::memory_order_relaxed);
++    fuxi_ub_log("ubwc-shadow active=%u hits=%llu seed=%llu copyback=%llu fallback=%llu",
++          act, (unsigned long long)h, (unsigned long long)sd, (unsigned long long)cb, (unsigned long long)fb);
++    fprintf(stderr, "[NM-UBWC-SHADOW] active=%u hits=%llu seed=%llu copyback=%llu fallback=%llu\n",
++            act, (unsigned long long)h, (unsigned long long)sd, (unsigned long long)cb, (unsigned long long)fb);
++}
++
+ @interface NMV2IoSurfaceRoot : NSObject {
+ @public
+     __weak id<MTLDevice> _device;
+     NMV2BackendBox *_backendBox;
+     NmV2ResourceInfo _res;
++    NmV2ResourceInfo _ubwcShadowRes;       // Optional private UBWC 4.0 shadow (backboardd fullscreen BGRA8 RT)
++    NmV2ResourceInfo _ubwcLinearViewRes;   // Linear IOSurface view matching _ubwcShadowRes for A2D seed/copyback
++    uint32_t _ubwcShadowPitch;
++    uint64_t _ubwcShadowBytes;
++    uint16_t _ubwcShadowFmt;
++    uint32_t _ubwcLastSeed;
++    BOOL _ubwcShadowValid;
+     IOSurfaceRef _iosurface;
+     uint64_t _pageAlignedBase;
+     uint64_t _totalPinBytes;
+@@ -1756,6 +1837,22 @@
+ 
+ @implementation NMV2IoSurfaceRoot
+ - (void)dealloc {
++    NmV2Device *ubwcDev = _backendBox ? _backendBox->_dev : nullptr;
++    if (_ubwcLinearViewRes.token_id != 0) {
++        if (ubwcDev) {
++            nm_v2_resource_destroy(ubwcDev, _ubwcLinearViewRes.token_id, _ubwcLinearViewRes.token_generation,
++                                   _ubwcLinearViewRes.token_kind, _ubwcLinearViewRes.token_flags);
++        }
++        _ubwcLinearViewRes.token_id = 0;
++    }
++    if (_ubwcShadowRes.token_id != 0) {
++        if (ubwcDev) {
++            nm_v2_resource_destroy(ubwcDev, _ubwcShadowRes.token_id, _ubwcShadowRes.token_generation,
++                                   _ubwcShadowRes.token_kind, _ubwcShadowRes.token_flags);
++        }
++        _ubwcShadowRes.token_id = 0;
++        g_nm_ubwc_shadow_active.fetch_sub(1u, std::memory_order_relaxed);
++    }
+     uint32_t destroyStatus = NM_V2_DESTROY_FREED;
+     if (_res.token_id != 0) {
+         NmV2Device *dev = _backendBox ? _backendBox->_dev : nullptr;
+@@ -9374,6 +9471,7 @@
+     BOOL _isImmutableGpuRo; // #912 P0-1: inherited from immutable-RO parent buffer (blocks BOTH GPU & CPU writes)
+     BOOL _aliasable;
+     BOOL _iosurfaceUseCounted;
++    BOOL _borrowsRootUbwcShadow; // YES when _res aliases _iosurfaceRoot->_ubwcShadowRes (owned by root)
+     BOOL _isBufferShadow;
+     NSUInteger _bufShadowOrigBpr;
+     NSUInteger _bufShadowLastRowBytes;
+@@ -10940,9 +11038,13 @@
+     CFTimeInterval _kernelEndTime;
+     CFTimeInterval _gpuStartTime;
+     CFTimeInterval _gpuEndTime;
++    NSMutableArray<NMV2IoSurfaceRoot *> *_dirtyUbwcShadowRoots;
++    uint64_t _fxWall0, _fxCpu0;   // nmcpu=1: first render encoder of this command buffer
+     BOOL _fpTracked;
+ }
+ @property(copy, nullable) NSString *label;
++- (void)_flushDirtyUbwcShadowsInCurrentBatch;
++- (void)_prepareUbwcShadowOf:(NMV2Texture *)tex write:(BOOL)write;
+ - (NSMutableDictionary *)userDictionary;
+ - (void)configWithCommandBufferDescriptor:(MTLCommandBufferDescriptor *)descriptor;
+ - (BOOL)_sealCurrentBatchSegment;
+@@ -15088,7 +15190,7 @@
+                 }
+             }
+             _smallSlab = nil;
+-        } else if (_res.token_id != 0) {
++        } else if (_res.token_id != 0 && !_borrowsRootUbwcShadow) {
+             BOOL recycled = NO;
+             if (_ownedPoolAllocBytes > 0ULL && _ownedPoolEpoch != 0ULL &&
+                 !_heap && !_iosurface && !_parentBuffer && !_parentTexture &&
+@@ -20471,6 +20573,7 @@
+ - (void)setResponsibleProcess:(pid_t)pid { _responsiblePid = pid; }
+ - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
+     if (!cb) return;
++    [cb _flushDirtyUbwcShadowsInCurrentBatch];
+     [cb _runCommitTimeUboCopies];
+     NSArray<NMV2ResidencySet *> *queueSets = nil;
+     NMV2_LOCK(self) {
+@@ -21116,12 +21219,18 @@
+         }
+         // Phase 3 Layer 4: emit A740 CCU clean + CACHE_FLUSH7 + WAIT_MEM_WRITES + WFI
+         // and reject direct UBWC compressed scanout (Contract 7) before display handoff.
++        NmV2ResourceInfo presentRes = nmTex->_res;
++        if (nmTex->_borrowsRootUbwcShadow && nmTex->_iosurfaceRoot &&
++            nmTex->_iosurfaceRoot->_ubwcLinearViewRes.token_id != 0) {
++            [self _flushDirtyUbwcShadowsInCurrentBatch];
++            presentRes = nmTex->_iosurfaceRoot->_ubwcLinearViewRes;
++        }
+         const int32_t rc = nm_v2_batch_present_drawable(
+             _batch,
+-            nmTex->_res.token_id,
+-            nmTex->_res.token_generation,
+-            nmTex->_res.token_kind,
+-            nmTex->_res.token_flags);
++            presentRes.token_id,
++            presentRes.token_generation,
++            presentRes.token_kind,
++            presentRes.token_flags);
+         if (rc != NM_V2_OK) {
+             NMV2_LOCK(self) {
+                 if (!_error) {
+@@ -21156,9 +21265,73 @@
+ - (void)presentDrawable:(id<MTLDrawable>)drawable options:(NSDictionary *)options {
+     (void)options;
+     [self presentDrawable:drawable];
++}
++// Blit encoder users of a shadowed scanout surface: bring a stale shadow up to date first, and note a write for the copyback.
++- (void)_prepareUbwcShadowOf:(NMV2Texture *)tex write:(BOOL)write {
++    NMV2Texture *owner = tex ? (tex->_parentTexture ?: tex) : nil;
++    if (!_batch || !owner || !owner->_borrowsRootUbwcShadow || !owner->_iosurfaceRoot) return;
++    NMV2IoSurfaceRoot *root = owner->_iosurfaceRoot;
++    if (root->_ubwcShadowRes.token_id == 0 || root->_ubwcLinearViewRes.token_id == 0) return;
++    const BOOL dirty = _dirtyUbwcShadowRoots && [_dirtyUbwcShadowRoots indexOfObjectIdenticalTo:root] != NSNotFound;
++    const uint32_t seed = root->_iosurface ? IOSurfaceGetSeed(root->_iosurface) : 0u;
++    os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++    const BOOL stale = !dirty && (!root->_ubwcShadowValid || root->_ubwcLastSeed != seed);
++    os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++    if (stale) {
++        const int32_t rc = nm_v2_batch_blit_copy_texture(
++            _batch,
++            root->_ubwcLinearViewRes.token_id, root->_ubwcLinearViewRes.token_generation,
++            root->_ubwcLinearViewRes.token_kind, root->_ubwcLinearViewRes.token_flags,
++            root->_ubwcShadowRes.token_id, root->_ubwcShadowRes.token_generation,
++            root->_ubwcShadowRes.token_kind, root->_ubwcShadowRes.token_flags,
++            root->_width, root->_height);
++        if (rc != NM_V2_OK) {fuxi_ub_log("ubwc shadow blit seed failed rc=%d", rc); return;}
++        os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++        root->_ubwcShadowValid = YES;
++        root->_ubwcLastSeed = seed;
++        os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++        g_nm_ubwc_shadow_seeds.fetch_add(1ULL, std::memory_order_relaxed);
++        _hasGpuCommands = YES;
++    }
++    if (!dirty) nm_v2_cb_retain_fast(self, root);
++    if (write && !dirty) {
++        if (!_dirtyUbwcShadowRoots) _dirtyUbwcShadowRoots = [[NSMutableArray alloc] init];
++        [_dirtyUbwcShadowRoots addObject:root];
++    }
++}
++- (void)_flushDirtyUbwcShadowsInCurrentBatch {
++    if (!_batch || !_dirtyUbwcShadowRoots || _dirtyUbwcShadowRoots.count == 0) return;
++    NSArray<NMV2IoSurfaceRoot *> *roots = [_dirtyUbwcShadowRoots copy];
++    [_dirtyUbwcShadowRoots removeAllObjects];
++    for (NMV2IoSurfaceRoot *root in roots) {
++        if (!root || root->_ubwcShadowRes.token_id == 0 || root->_ubwcLinearViewRes.token_id == 0) continue;
++        const int32_t crc = nm_v2_batch_blit_copy_texture(
++            _batch,
++            root->_ubwcShadowRes.token_id, root->_ubwcShadowRes.token_generation,
++            root->_ubwcShadowRes.token_kind, root->_ubwcShadowRes.token_flags,
++            root->_ubwcLinearViewRes.token_id, root->_ubwcLinearViewRes.token_generation,
++            root->_ubwcLinearViewRes.token_kind, root->_ubwcLinearViewRes.token_flags,
++            root->_width, root->_height);
++        if (crc != NM_V2_OK) {
++            fuxi_ub_log("ubwc shadow copyback blit failed rc=%d %ux%u", crc, root->_width, root->_height);
++            NMV2_LOCK(self) {
++                if (!_error) _error = nm_make_error(crc, @"UBWC scanout shadow copyback blit failed");
++            }
++            continue;
++        }
++        const uint32_t curSeed = root->_iosurface ? IOSurfaceGetSeed(root->_iosurface) : 0u;
++        os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++        root->_ubwcLastSeed = curSeed;
++        root->_ubwcShadowValid = YES;
++        os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++        g_nm_ubwc_shadow_copybacks.fetch_add(1ULL, std::memory_order_relaxed);
++        _hasGpuCommands = YES;
++    }
++    nm_v2_ubwc_shadow_maybe_log();
+ }
+ - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
+     if (![event isKindOfClass:[NMV2Event class]] || !_batch) return;
++    [self _flushDirtyUbwcShadowsInCurrentBatch];
+     BOOL hasPendingShadowWrite = NO;
+     NMV2_LOCK(self) {
+         if (_status >= MTLCommandBufferStatusCommitted) return;
+@@ -21215,6 +21388,7 @@
+ - (BOOL)_sealCurrentBatchSegment {
+     NMV2DeviceState *st = nm_v2_state(_device);
+     if (!st || !st->_dev || !_batch) return NO;
++    [self _flushDirtyUbwcShadowsInCurrentBatch];
+     NmV2CommandBatch *fresh = nullptr;
+     if (nm_v2_batch_create(st->_dev, &fresh) != NM_V2_OK || !fresh) {
+         NMV2_LOCK(self) {
+@@ -23227,6 +23401,13 @@
+     }
+ }
+ - (void)commit {
++    if (!fuxi_cpu_stat_on() || !_fxWall0) {[self _fxCommit]; return;}
++    const uint64_t w1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), c1 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++    const uint64_t w0 = _fxWall0, c0 = _fxCpu0;
++    [self _fxCommit];
++    fuxi_cpu_stat_add(w0, w1, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), c0, c1, clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID));
++}
++- (void)_fxCommit {
+     if (_queue) {
+         static dispatch_once_t inlineCommitOnce;
+         static BOOL inlineCommitEnabled = YES;
+@@ -23259,6 +23440,7 @@
+         [_queue _commitBuffer:self preferInline:preferInline];
+         return;
+     }
++    [self _flushDirtyUbwcShadowsInCurrentBatch];
+     [self _runCommitTimeUboCopies];
+     [self _registerCommittedShadowWritesIfNeeded];
+     BOOL shouldRun = NO;
+@@ -23575,6 +23757,10 @@
+ }
+ 
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
++    if (!_fxWall0 && fuxi_cpu_stat_on()) {
++        _fxWall0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        _fxCpu0 = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++    }
+     if (!desc || !_batch) {
+         NMV2_LOCK(self) {
+             _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"renderCommandEncoderWithDescriptor: invalid descriptor or batch");
+@@ -24576,6 +24762,62 @@
+         }
+         if (![self _recordCommandAccesses:passAccesses allowSplit:YES outDidSplit:nullptr]) {
+             return nil;
++        }
++    }
++
++    // Scanout UBWC shadow (Path A): seed LINEAR->UBWC if first use or IOSurface seed changed,
++    // and track dirty shadow roots for single end-of-CB A2D UBWC->LINEAR copyback before fence/event.
++    if (nm_v2_scanout_ubwc_shadow_enabled()) {
++        for (int i = 0; i < 8; ++i) {
++            NMV2Texture *ct = colorTextures[i];
++            if (!ct) continue;
++            NMV2Texture *owner = ct->_parentTexture ?: ct;
++            if (!owner->_borrowsRootUbwcShadow || !owner->_iosurfaceRoot) continue;
++            NMV2IoSurfaceRoot *sroot = owner->_iosurfaceRoot;
++            if (sroot->_ubwcShadowRes.token_id == 0 || sroot->_ubwcLinearViewRes.token_id == 0) continue;
++            const uint32_t curSeed = sroot->_iosurface ? IOSurfaceGetSeed(sroot->_iosurface) : 0u;
++            const BOOL alreadyDirtyInCb = (_dirtyUbwcShadowRoots && [_dirtyUbwcShadowRoots indexOfObjectIdenticalTo:sroot] != NSNotFound);
++            BOOL needSeed = NO;
++            os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++            if (!alreadyDirtyInCb && (!sroot->_ubwcShadowValid || sroot->_ubwcLastSeed != curSeed)) {
++                if (rp.colors[i].load_action == NM_LOAD_ACTION_CLEAR &&
++                    rp.render_width == sroot->_width && rp.render_height == sroot->_height) {
++                    sroot->_ubwcShadowValid = YES;
++                    sroot->_ubwcLastSeed = curSeed;
++                } else {
++                    needSeed = YES;
++                }
++            }
++            os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++            if (needSeed) {
++                const int32_t src = nm_v2_batch_blit_copy_texture(
++                    _batch,
++                    sroot->_ubwcLinearViewRes.token_id, sroot->_ubwcLinearViewRes.token_generation,
++                    sroot->_ubwcLinearViewRes.token_kind, sroot->_ubwcLinearViewRes.token_flags,
++                    sroot->_ubwcShadowRes.token_id, sroot->_ubwcShadowRes.token_generation,
++                    sroot->_ubwcShadowRes.token_kind, sroot->_ubwcShadowRes.token_flags,
++                    sroot->_width, sroot->_height);
++                if (src != NM_V2_OK) {
++                    fuxi_ub_log("ubwc shadow seed blit failed rc=%d %ux%u", src, sroot->_width, sroot->_height);
++                    NMV2_LOCK(self) {
++                        if (!_error) _error = nm_make_error(src, @"UBWC scanout shadow seed blit failed");
++                    }
++                    return nil;
++                }
++                os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++                sroot->_ubwcShadowValid = YES;
++                sroot->_ubwcLastSeed = curSeed;
++                os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++                g_nm_ubwc_shadow_seeds.fetch_add(1ULL, std::memory_order_relaxed);
++                _hasGpuCommands = YES;
++            }
++            const BOOL writesColor = (rp.colors[i].store_action != NM_STORE_ACTION_DONT_CARE) ||
++                                     (rp.colors[i].load_action == NM_LOAD_ACTION_CLEAR);
++            if (writesColor && !alreadyDirtyInCb) {
++                if (!_dirtyUbwcShadowRoots) _dirtyUbwcShadowRoots = [[NSMutableArray alloc] init];
++                [_dirtyUbwcShadowRoots addObject:sroot];
++                nm_v2_cb_retain_fast(self, sroot);
++            }
+         }
+     }
+ 
+@@ -25300,6 +25542,8 @@
+     }
+     NMV2Texture *s = (NMV2Texture *)sourceTexture;
+     NMV2Texture *d = (NMV2Texture *)destinationTexture;
++    [_cmdBuf _prepareUbwcShadowOf:s write:NO];
++    [_cmdBuf _prepareUbwcShadowOf:d write:YES];
+     if (d->_isImmutableGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+@@ -25935,6 +26179,7 @@
+     }
+     NMV2Buffer *s = (NMV2Buffer *)sourceBuffer;
+     NMV2Texture *d = (NMV2Texture *)destinationTexture;
++    [_cmdBuf _prepareUbwcShadowOf:d write:YES];
+     if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
+     if (d->_isImmutableGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+@@ -26480,6 +26725,7 @@
+     }
+     NMV2Texture *s = (NMV2Texture *)sourceTexture;
+     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
++    [_cmdBuf _prepareUbwcShadowOf:s write:NO];
+     if (d->_isGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: cannot write GPU read-only destination buffer");
+@@ -33997,14 +34243,107 @@
+                                            activeInfo.token_kind, activeInfo.token_flags);
+                     [st _releaseIoSurfaceRoot:root];
+                     return nil;
++                }
++            }
++
++            // Optional Path A: persistent UBWC 4.0 shadow keyed by NMV2IoSurfaceRoot (IOSurface identity).
++            // Strictly gated to backboardd + fullscreen + BGRA8 + single-plane + RW RenderTarget
++            // (excludes RO app-layer IOSurfaces composited from other processes).
++            BOOL useUbwcShadow = NO;
++            if (desc.width >= 1080 && desc.height >= 2000) {
++                static std::atomic<uint32_t> sSeen{0};
++                const char *prog = getprogname();
++                if (prog && !strcmp(prog, "backboardd") && sSeen.fetch_add(1u) < 24u)
++                    fuxi_ub_log("ubwc surface %lux%lu on=%d ro=%d mask=%u usage=0x%lx planes=%zu type=%lu mips=%lu samples=%lu fmt=%u bpr=%zu",
++                                (unsigned long)desc.width, (unsigned long)desc.height, nm_v2_scanout_ubwc_shadow_enabled(), wantRo,
++                                root->_gpuAccessMask, (unsigned long)desc.usage, (size_t)planeCount, (unsigned long)desc.textureType,
++                                (unsigned long)desc.mipmapLevelCount, (unsigned long)desc.sampleCount, fmt, (size_t)bpr);
++            }
++            if (nm_v2_scanout_ubwc_shadow_enabled() &&
++                !wantRo &&
++                ((root->_gpuAccessMask & 2u) != 0u) &&
++                ((desc.usage & MTLTextureUsageRenderTarget) != 0u) &&
++                planeCount <= 1 && !bindBiPlanarYCbCr && plane == 0 &&
++                desc.textureType == MTLTextureType2D &&
++                desc.mipmapLevelCount <= 1 && desc.sampleCount <= 1 &&
++                desc.width >= 1080 && desc.height >= 2000 &&
++                (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB)) {
++                os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++                const BOOL alreadyHas = (root->_ubwcShadowRes.token_id != 0 &&
++                                         root->_ubwcLinearViewRes.token_id != 0 &&
++                                         root->_ubwcShadowFmt == fmt);
++                os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++                if (alreadyHas) {
++                    useUbwcShadow = YES;
++                } else if (g_nm_ubwc_shadow_active.load(std::memory_order_relaxed) < kNMV2ScanoutUbwcShadowMaxActive) {
++                    NmA740Ubwc4Layout ubwc{};
++                    if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++                                                     1u, 1u, 1u, &ubwc) == NM_EMIT_OK) {
++                        NmV2ResourceInfo ubwcInfo{};
++                        if (nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, ubwc.total_bo_bytes, 4096,
++                                                             fmt, NM_LAYOUT_UBWC_4,
++                                                             (uint32_t)desc.width, (uint32_t)desc.height,
++                                                             ubwc.pixel_pitch, 0, &ubwcInfo) == NM_V2_OK &&
++                            ubwcInfo.token_id != 0) {
++                            os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++                            if (root->_ubwcShadowRes.token_id == 0) {
++                                root->_ubwcShadowRes = ubwcInfo;
++                                root->_ubwcLinearViewRes = activeInfo; // Root takes ownership of the linear view
++                                root->_ubwcShadowPitch = ubwc.pixel_pitch;
++                                root->_ubwcShadowBytes = ubwc.total_bo_bytes;
++                                root->_ubwcShadowFmt = fmt;
++                                root->_ubwcLastSeed = IOSurfaceGetSeed(iosurface);
++                                root->_ubwcShadowValid = NO;
++                                g_nm_ubwc_shadow_active.fetch_add(1u, std::memory_order_relaxed);
++                                activeInfo = NmV2ResourceInfo{}; // Transferred to root->_ubwcLinearViewRes
++                                useUbwcShadow = YES;
++                            } else {
++                                useUbwcShadow = (root->_ubwcShadowFmt == fmt && root->_ubwcLinearViewRes.token_id != 0);
++                                if (!useUbwcShadow) fuxi_ub_log("ubwc shadow bypassed: fmt %u on a surface shadowed as %u", fmt, root->_ubwcShadowFmt);
++                            }
++                            os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++                            if (activeInfo.token_id != 0) {
++                                // Lost race: destroy duplicate UBWC BO; keep or destroy activeInfo below.
++                                nm_v2_resource_destroy(st->_dev, ubwcInfo.token_id, ubwcInfo.token_generation,
++                                                       ubwcInfo.token_kind, ubwcInfo.token_flags);
++                            }
++                        } else {
++                            g_nm_ubwc_shadow_fallbacks.fetch_add(1ULL, std::memory_order_relaxed);
++                        }
++                    } else {
++                        g_nm_ubwc_shadow_fallbacks.fetch_add(1ULL, std::memory_order_relaxed);
++                    }
++                } else {
++                    g_nm_ubwc_shadow_fallbacks.fetch_add(1ULL, std::memory_order_relaxed);
+                 }
++                if (useUbwcShadow) {
++                    if (activeInfo.token_id != 0) {
++                        nm_v2_resource_destroy(st->_dev, activeInfo.token_id, activeInfo.token_generation,
++                                               activeInfo.token_kind, activeInfo.token_flags);
++                        activeInfo = NmV2ResourceInfo{};
++                    }
++                    g_nm_ubwc_shadow_hits.fetch_add(1ULL, std::memory_order_relaxed);
++                }
++                nm_v2_ubwc_shadow_maybe_log();
+             }
+ 
+             st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
+             NMV2Texture *tex = [[NMV2Texture alloc] init];
+             tex->_device = (id<MTLDevice>)self;
+             tex->_backendBox = st->_backendBox;
+-            tex->_res = activeInfo;
++            if (useUbwcShadow) {
++                tex->_res = root->_ubwcShadowRes;
++                tex->_layout = NM_LAYOUT_UBWC_4;
++                tex->_borrowsRootUbwcShadow = YES;
++                tex->_bytesPerRow = root->_ubwcShadowPitch;
++                tex->_bytesPerImage = (NSUInteger)root->_ubwcShadowBytes;
++                tex->_bufferOffset = 0;
++            } else {
++                tex->_res = activeInfo;
++                tex->_bytesPerRow = bpr;
++                tex->_bytesPerImage = (NSUInteger)planeBytes;
++                tex->_bufferOffset = (NSUInteger)planeOffsetFromPage;
++            }
+             tex->_iosurfaceRoot = root;
+             tex->_physRange = p0PhysRange;
+             tex->_plane1PhysRange = p1PhysRange;
+@@ -34014,10 +34353,7 @@
+             CFRetain(iosurface);
+             tex->_iosurface = iosurface;
+             tex->_iosurfacePlane = plane;
+-            tex->_bytesPerRow = bpr;
+             tex->_plane1BytesPerRow = plane1Bpr;
+-            tex->_bytesPerImage = (NSUInteger)planeBytes;
+-            tex->_bufferOffset = (NSUInteger)planeOffsetFromPage;
+             tex->_nmPixelFormat = fmt;
+             tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
+             nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+--- out-k2a/FuxiSupport.mm	2026-12-16 10:34:30
++++ out-u/FuxiSupport.mm	2026-12-16 11:11:56
+@@ -156,6 +156,8 @@
+         setenv("CA_DISPLAY_EDR_HEADROOM", "1", 1);
+         setenv("CA_FP16_MIN_HEADROOM", "1e30", 1);
+         setenv("CA_ALLOW_EDR_MIRRORING", "0", 1);
++        // nm-ubwc-shadow=1: the compositor draws full-screen surfaces in a private compressed copy, copied back once per command buffer.
++        if (fuxi_nm::bootArgSet("nm-ubwc-shadow=1")) setenv("NM_SCANOUT_UBWC_SHADOW", "1", 1);
+         unsigned r = 0;
+         fuxi_nm::Gpu gpu;
+         if (fuxi_nm::bootArgSet("fb-bgra=1"))

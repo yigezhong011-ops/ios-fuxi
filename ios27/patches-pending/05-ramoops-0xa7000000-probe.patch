@@ -1,0 +1,29 @@
+diff --git a/package/FuxiHwdt.inc.c b/package/FuxiHwdt.inc.c
+--- a/package/FuxiHwdt.inc.c
++++ b/package/FuxiHwdt.inc.c
+@@ -154,6 +154,23 @@ static void fuxi_hwdt_start(void) {
+   unsigned secs = 0;
+   if (started) return;
+   started = 1;
++  /* Opt-in 15-line probe: verify whether ramoops 0xa7000000 survives warm/Gunyah-WDT reset before building a ring buffer. */
++  {
++    unsigned rp = 0;
++    if (PE_parse_boot_argn("fuxi-ramoops-probe", &rp, sizeof(rp)) && rp) {
++      volatile uint64_t *p = (volatile uint64_t *)ml_io_map(0xa7000000ULL, 0x1000);
++      if (p) {
++        const uint64_t magic = 0x4658465250524f42ULL; /* "FXFRPROB" */
++        uint64_t w0 = p[0], w1 = p[1], w2 = p[2], w3 = p[3];
++        uint64_t seq = (w0 == magic) ? (w1 + 1ULL) : 1ULL;
++        printf("fuxi ramoops-probe: pre  0xa7000000 = %016llx %016llx %016llx %016llx (hit=%d)\n",
++               w0, w1, w2, w3, (w0 == magic) ? 1 : 0);
++        p[0] = magic; p[1] = seq; p[2] = mach_absolute_time(); p[3] = ~seq;
++        __asm__ volatile("dsb sy" ::: "memory");
++        printf("fuxi ramoops-probe: post 0xa7000000 = %016llx seq=%llu\n", p[0], seq);
++      } else {
++        printf("fuxi ramoops-probe: ml_io_map(0xa7000000) failed\n");
++      }
++    }
++  }
+   /* fuxi iOS 27 (Claude 2026-12-08): on by default at 20 s, because the command line has no room left (990 of 994 bytes)
+    * and two stage 8 boots hung at ~52 s with nothing to bring the phone back. fuxi-hwdt=0 turns it off. */
+   if (!PE_parse_boot_argn("fuxi-hwdt", &secs, sizeof(secs))) secs = 20;

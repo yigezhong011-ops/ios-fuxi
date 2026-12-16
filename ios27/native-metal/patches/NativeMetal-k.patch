@@ -1,0 +1,61 @@
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index eaabb70..3a2226b 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -4294,6 +4294,28 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                  static_cast<uint64_t>(fb_fetch_barrier_count) * gmem_active_tiles > fb_barrier_tile_limit)) {
+                                 fb_fetch_pre_vsc_demote = true;
+                             }
++                            // fuxi r383: the compositor's glass passes are full-screen load+store FB-fetch passes of few draws on the
++                            // LINEAR scanout surface; the 2-4 tile GMEM load/store alone costs ~0.7-0.9 ms each, 5-7 times a frame
++                            // (r382). Draw them in SYSMEM.
++                            // r385: only passes that resume a surface an earlier pass of this batch drew (the first, full-screen pass has large
++                            // overlaps and is faster in GMEM: 0.9-1.1 ms against 1.3-1.9).
++                            bool resumes_target = false;
++                            for (uint32_t j = 0u; j < ci && !resumes_target; ++j) {
++                                if (commands[j].opcode != NM_CMD_BEGIN_PASS ||
++                                    commands[j].payload_bytes < sizeof(NmRenderPassBeginPayload)) continue;
++                                NmRenderPassBeginPayload prev{};
++                                std::memcpy(&prev, batch_bytes + hdr.payload_offset + commands[j].payload_offset, sizeof(prev));
++                                resumes_target = prev.color_count >= 1u && prev.colors[0].va == rp.colors[0].va;
++                            }
++                            if (resumes_target &&
++                                limits.chip_id == NM_ADRENO740_CHIP_ID && gmem_active_tiles > 1u && pass_draw_count <= 96u &&
++                                rp.color_count == 1u && !rp.has_depth_stencil &&
++                                (rp.sample_count ? rp.sample_count : 1u) == 1u &&
++                                rp.colors[0].va != 0ULL && rp.colors[0].layout == NM_LAYOUT_LINEAR &&
++                                rp.colors[0].load_action == NM_LOAD_ACTION_LOAD &&
++                                rp.colors[0].store_action == NM_STORE_ACTION_STORE) {
++                                fb_fetch_pre_vsc_demote = true;
++                            }
+                         }
+                         // SB6_FS_TEX reload points: when the body binds framebuffer-fetch pipelines,
+                         // split it right after each such bind and emit the load from IB1 between the
+@@ -5122,6 +5144,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 pe.mrt = static_cast<uint16_t>(rp.color_count);
+                                 pe.tiles = static_cast<uint16_t>(std::min<uint32_t>(gmem_active_tiles, 65535u));
+                                 pe.flags = pack_rp_prof_flags(rp, run_hw_vsc, gmem_lrz_was_active);
++                                if (is_fb_fetch_pass) pe.flags |= (1u << 10);   // fuxi r383: F in the pass profile
+                                 pe.c0_fmt = rp.color_count > 0u ? rp.colors[0].pixel_format : 0u;
+                                 pe.ds_fmt = rp.has_depth_stencil ? rp.depth_stencil.pixel_format : 0u;
+                                 pe.ts_start_slot = prof_gmem_start;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 3f82df5..eb5a85f 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -38854,6 +38854,7 @@ static Class nm_v2_metal_device_class(void) {
+     return deviceCls;
+ }
+ 
++extern "C" void fuxi_nm_render_server_setup(void);
+ @implementation NativeAdrenoMetalDevice
+ 
+ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+@@ -38872,6 +38873,7 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+     if (!port || !nm_check_publish_marker()) {
+         return nil;
+     }
++    fuxi_nm_render_server_setup();   // fuxi: 8-bit framebuffer (RGhA goes through the slow, grey CPU copy)
+     NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
+     if (!state) {
+         return nil;

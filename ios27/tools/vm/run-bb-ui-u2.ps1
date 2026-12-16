@@ -5,13 +5,13 @@
 #   -KeepAppleID（12-11）：不改名 smp，Apple ID 注入保持开（基带 Fake Boot 靠注入进 CommCenter）
 #   -NoCC：disable-jobs -> dj，加 dj=com.apple.CommCenter（关掉 CommCenter）
 param([Parameter(Mandatory)][string]$RunId, [Parameter(Mandatory)][string]$Tag, [Parameter(Mandatory)][string]$Name,
-      [switch]$NoCC, [string[]]$Extra = @(), [int]$AutoFb = 250, [string[]]$Rename = @(), [switch]$Bbfw, [string]$BbfwDir = 'Mav25-trunc', [switch]$KeepWifi, [switch]$Apps, [switch]$AppStore, [switch]$ShortAutoFb, [switch]$KeepAppleID, [int[]]$ShotAt = @(), [string[]]$Drop = @(), [string[]]$AddonRemove = @(), [switch]$NoTsim, [string]$LogdumpList = '/mnt/e/DSH-Fuxi/ios27/claude/logdump-processes-baseband.txt')
+      [switch]$NoCC, [string[]]$Extra = @(), [int]$AutoFb = 250, [string[]]$Rename = @(), [switch]$Bbfw, [string]$BbfwDir = 'Mav25-trunc', [switch]$KeepWifi, [switch]$Apps, [switch]$AppStore, [switch]$ShortAutoFb, [switch]$KeepAppleID, [int[]]$ShotAt = @(), [string[]]$Drop = @(), [string[]]$AddonRemove = @(), [switch]$NoTsim, [string]$Ts = '1120', [string]$LogdumpList = '/mnt/e/DSH-Fuxi/ios27/claude/logdump-processes-baseband.txt')
 $ErrorActionPreference = 'Stop'
 $dir = "E:\DSH-Fuxi\ios27\stage8-unified-$Tag"; New-Item -ItemType Directory -Force $dir | Out-Null
 $imgName = "boot-$Tag-bb-$Name.img"
 # 12-10：-ShortAutoFb 把内核里的 fuxi-auto-fb 等长改名为 afb（省 9 字节给对比参数）；改名失败会在启动前报错，不会上机
 if ($ShortAutoFb) { $Rename += 'fuxi-auto-fb=afb' }
-$extraArgs = @('fuxi-modem=15', $(if ($ShortAutoFb) { "afb=$AutoFb" } else { "fuxi-auto-fb=$AutoFb" })) + $(if ($Apps) { @('ts=1120') } elseif ($AppStore) { @('ts=2120') } else { @() }) + $(if ($NoCC) { @('dj=com.apple.CommCenter') } else { @() }) + $Extra
+$extraArgs = @('fuxi-modem=15', $(if ($ShortAutoFb) { "afb=$AutoFb" } else { "fuxi-auto-fb=$AutoFb" })) + $(if ($Apps) { @("ts=$Ts") } elseif ($AppStore) { @('ts=2120') } else { @() }) + $(if ($NoCC) { @('dj=com.apple.CommCenter') } else { @() }) + $Extra
 $argv = @('-I', '/mnt/e/DSH-Fuxi/tools/prep-boot-img.py', '--run-id', $RunId, '--out-dir', "/mnt/e/DSH-Fuxi/ios27/stage8-unified-$Tag",
     '--out-name', $imgName, '--tmp-tag', "$Tag-bb-$Name", '--extra-args') + $extraArgs + @('--drop-args', 'bluetooth=1') + $(if ($KeepWifi) { @() } else { @('wifi-aj=1') }) + $Drop
 # -Bbfw：Mav25 固件（苹果二进制，只在本地镜像里）挂到 /usr/standalone/firmware，外加 logdump 抓基带进程
@@ -52,5 +52,16 @@ foreach ($g in 350,1500) { $rows = @($appRows | Where-Object gap -eq $g); if ($r
 $line = "$(Get-Date -Format 'MM-dd HH:mm') $Tag bb-$Name$appSum：SpringBoard ${fp}MB，串口到 t=${t}s，翻页 $fl，模拟触控 $(if($tsim){'完成'}else{'无'})，CommCenter 行 $cc，回 fastboot $(if($ok){'OK'}else{'ALERT'}) | $(Split-Path $log -Leaf)"
 Add-Content -Path 'E:\DSH-Fuxi\ios27\claude\bb-results.txt' -Encoding utf8 -Value $line
 $line
+# 12-16 声音检查（用户：不要再把声音弄丢了）：4711a76-nm18 用户确认有声音时的特征。触感就绪服务已发布、声音驱动已加载、有写入、没有映射失败、
+# 音频服务没有崩溃、功放正常。新镜像出现 SOUND ALERT 就不能给用户用，也不能合并。旧镜像没有这一行，只报 UNKNOWN。
+$svc = (Select-String -Path $log -Pattern 'fuxi audio svc: state (\d+) ahs (\d+) .*mapfail (\d+) \| hal loads (\d+) writes (\d+)' | Select-Object -Last 1)
+$amp = [bool](Select-String -Path $log -Pattern 'fuxi audio: stage 60 .* amps 0x3 .* err 0 ' -Quiet)
+$adx = (Select-String -Path $log -Pattern 'sheng-exit: audiomxd|AVHapticClient.*timed out|FailedToBecomeReadyForPlayback' | Measure-Object).Count
+if (-not $svc) { $snd = 'SOUND UNKNOWN（没有声音服务的记录：旧镜像，或新代码丢了）' }
+else { $g = $svc.Matches[0].Groups
+    $good = $g[1].Value -eq '1' -and $g[2].Value -eq '1' -and $g[3].Value -eq '0' -and [int]$g[4].Value -ge 1 -and [int]$g[5].Value -gt 0 -and $amp -and $adx -eq 0
+    $snd = "$(if ($good) {'SOUND OK'} else {'SOUND ALERT'})：服务 $($g[1].Value) 触感就绪 $($g[2].Value) 映射失败 $($g[3].Value) 驱动加载 $($g[4].Value) 写入 $($g[5].Value) 功放 $amp 故障 $adx" }
+$snd
+Add-Content -Path 'E:\DSH-Fuxi\ios27\claude\bb-results.txt' -Encoding utf8 -Value "    $snd"
 if (-not $ok) { 'RESULT ALERT'; exit 2 }
 'RESULT OK'

@@ -1,5 +1,7 @@
 # 小米 13 运行 iOS 27：成果总览（截至 2026-12-15）
 
+> **最新快照（2026-12-16，回退 iOS 17 前）**：[progress/2026-12-16](../progress/2026-12-16/README.md)。基带见 [BASEBAND.md](BASEBAND.md)，相机和震动见 [CAMERA-HAPTICS.md](CAMERA-HAPTICS.md)，原生驱动改动见 [native-metal/](native-metal/)，本地编译改动见 [local-build/](local-build/)。下面的状态表停在 12-15。
+
 小米 13（`fuxi`，骁龙 8 Gen 2 / SM8550）上运行 **iOS 27.0.1（24A446）**。系统按 iPhone 17（`iPhone18,3` / `V57AP`）的身份启动，基于 UniXNU 格式 2 设备仓库。
 
 - 上游设备仓库：[Mrioosts/UniXNU-fuxi](https://github.com/Mrioosts/UniXNU-fuxi)

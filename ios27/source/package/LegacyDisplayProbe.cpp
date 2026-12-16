@@ -36,12 +36,14 @@ extern "C" void fuxi_haptics_probe(void);
 extern "C" void sheng_thermal_probe(void);
 extern "C" void sheng_cpufreq_probe(void);
 extern "C" void sheng_gpu_power_probe(void);
-extern "C" void sheng_video_probe(void) __attribute__((weak_import));   // VideoProbe.cpp (QcomIris VPU), sheng-video=0 leaves it off
+extern "C" void sheng_video_probe(void) __attribute__((weak_import));
+extern "C" void fuxi_panic_fb_install(void) __attribute__((weak_import));   // FuxiHwdt.inc.c: panic -> fastboot (claude 12-10)   // VideoProbe.cpp (QcomIris VPU), sheng-video=0 leaves it off
 extern "C" void fuxi_backlight_display_power(bool on);
 extern "C" void fuxi_cpufreq_display_power(bool on);
 extern "C" void fuxi_gpu_display_power(bool on);
 extern "C" void native_touch_probe(void);
 extern "C" void native_hid_input_probe(void);
+extern "C" void fuxi_camera_probe(void) __attribute__((weak_import));
 extern "C" volatile uint32_t native_gpu_power_stage, native_gpu_metal_stage, native_gpu_probe_done;
 extern "C" int32_t native_gpu_zap[8];
 extern "C" volatile int native_gpu_addon_stage, native_gpu_addon_status;
@@ -83,29 +85,35 @@ static IOMemoryMap *usbScreenshotMapping;
 static IOBufferMemoryDescriptor *usbScreenshotBuffer;
 static struct qcom_usb_framebuffer usbScreenshotFb;
 
+// 12-11 (Claude): the USB link moves only 2-3 blocks of 192 B a second, so a full 1080x2400 home screen never arrives.
+// Send a small picture instead: the status bar's right corner (signal, Wi-Fi, battery) at half size on top, and the
+// whole screen at 1/20 size below it, enough to tell the Apple logo from the home screen and read the signal bars.
 static int fuxiUsbScreenshotCapture(void *cookie, uint8_t *rgb, size_t capacity,
                                     uint32_t *width, uint32_t *height) {
     const auto *fb = static_cast<const struct qcom_usb_framebuffer *>(cookie);
     if (!fb || !fb->pixels || !rgb || !width || !height || !fb->width || !fb->height) return 0;
-    const size_t rgbBytes = (size_t)fb->width * (size_t)fb->height * 3u;
-    if (capacity < rgbBytes || fb->stride < fb->width * 4u ||
-        (size_t)fb->height * (size_t)fb->stride > fb->bytes) return 0;
+    if (fb->stride < fb->width * 4u || (size_t)fb->height * (size_t)fb->stride > fb->bytes) return 0;
+    const uint32_t cropW = (fb->width * 3u / 10u) & ~1u, cropH = (fb->width / 10u) & ~1u;   // 324x108 on fuxi
+    const uint32_t outW = cropW / 2u, topH = cropH / 2u;                                    // 162x54
+    const uint32_t thumbW = fb->width / 20u, thumbH = fb->height / 20u;                     // 54x120
+    if (!outW || !topH || !thumbW || !thumbH || thumbW > outW || cropW > fb->width || cropH > fb->height) return 0;
+    const uint32_t outH = topH + thumbH;
+    if (capacity < (size_t)outW * outH * 3u) return 0;
     // When DPU direct scanout is active, copy the live IOSurface into boot memory first.
     native_legacy_direct_snapshot();
-    uint8_t *dst = rgb;
-    for (uint32_t y = 0; y < fb->height; ++y) {
-        const volatile uint8_t *row = fb->pixels + (size_t)y * fb->stride;
-        for (uint32_t x = 0; x < fb->width; ++x) {
-            const uint8_t b = row[x * 4u + 0u];
-            const uint8_t g = row[x * 4u + 1u];
-            const uint8_t r = row[x * 4u + 2u];
-            *dst++ = r;
-            *dst++ = g;
-            *dst++ = b;
-        }
-    }
-    *width = fb->width;
-    *height = fb->height;
+    auto put = [&](uint32_t ox, uint32_t oy, uint32_t sx, uint32_t sy) {
+        const volatile uint8_t *px = fb->pixels + (size_t)sy * fb->stride + (size_t)sx * 4u;
+        uint8_t *d = rgb + ((size_t)oy * outW + ox) * 3u;
+        d[0] = px[2]; d[1] = px[1]; d[2] = px[0];
+    };
+    for (size_t i = 0; i < (size_t)outW * outH * 3u; ++i) rgb[i] = 0;
+    const uint32_t cropX = fb->width - cropW;
+    for (uint32_t y = 0; y < topH; ++y)
+        for (uint32_t x = 0; x < outW; ++x) put(x, y, cropX + x * 2u, y * 2u);
+    for (uint32_t y = 0; y < thumbH; ++y)
+        for (uint32_t x = 0; x < thumbW; ++x) put(x, topH + y, x * 20u + 10u, y * 20u + 10u);
+    *width = outW;
+    *height = outH;
     return 1;
 }
 static IORegistryEntry *unitScaleChosen;
@@ -353,6 +361,7 @@ void native_legacy_swap_stage(unsigned stage) {
 static volatile uint64_t vsyncEvents[6];
 static volatile unsigned vsyncHz;
 
+uint64_t fuxi_vsync_event_count(unsigned event) {return event < 6 ? vsyncEvents[event] : 0;}
 void native_legacy_vsync_observed(unsigned event, unsigned hz) {
     if (event < 6) vsyncEvents[event] = vsyncEvents[event] + 1;
     vsyncHz = hz;
@@ -551,6 +560,7 @@ __attribute__((noreturn, noinline)) void native_legacy_backend_guard(unsigned sl
 }
 
 void native_legacy_display_probe(void) {
+    if (&fuxi_panic_fb_install) fuxi_panic_fb_install();
     if (native_legacy_stage) return;
     native_legacy_stage = 1;
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
@@ -841,6 +851,7 @@ void native_legacy_display_late_probe(void) {
                         // Bring up Xiaomi 13 ST FTM5 touch controller and V57AP IOHIDDevice digitizer before backboardd starts.
                         native_touch_probe();
                         native_hid_input_probe();
+                        if (fuxi_camera_probe) fuxi_camera_probe();
                         return;
                     }
                 }
@@ -864,4 +875,152 @@ void native_legacy_display_late_probe(void) {
     native_legacy_stage = 8;
     native_legacy_display_checkpoint();
 }
+}
+
+// ---- 12-14 Claude: hardware DPU VBlank IRQ for GopFramebuffer PR 16 (gop-hw-vblank) ----
+// Ported from zus12873/UniXNU-sheng feat/sheng-standby-psci-ifpc-gpu-tuning package/ShengDisplayStandby.cpp
+// (mdssVblankIrq / vblankApplyHw / sheng_dpu_vblank_register / _arm / _last_abs) and ShengDisplayStandby.h
+// (SM8550 MDSS 0x0ae00000, MDP 0x0ae01000, GIC SPI 83, MDP INTR_EN/STATUS/CLEAR 0x10/0x14/0x18, INTF_1 VSYNC bit 27).
+// Same SoC (SM8550 / DPU 9.0); fuxi drives one DSI on INTF_1. fuxi has no display standby driver, so the clock-gated
+// and suspend checks of the original are left out. Off unless boot argument fvb=1: without it register() answers -1
+// and GopFramebuffer keeps its software latch timer.
+extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                                      uint32_t *readback, uint64_t *affinity) __attribute__((weak_import));
+extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+// 12-16: fuxi's panel is a command mode panel, so the INTF_1 VSYNC bit never comes (fvb=1: 0 interrupts). fvb=2 takes the tear-effect
+// read pointer instead, as Linux does: dpu_hw_interrupts.c MDP_INTF_REV_7xxx_TEAR (MDP + 0x34800 + 0x1000 * intf: enable 0, status 4,
+// clear 8) and dpu_9_0_sm8550.h intf_1 intr_tear_rd_ptr = bit 2. fvb=3 also reports its time to the render server.
+// The tear check setup itself (INTF_1 + 0x280..) is the boot loader's and is only read.
+namespace fuxi_vblank {
+static const uint64_t kIntf1Base = 0x0ae36000ull;
+static const uint32_t kTearEn = 0x800u, kTearStatus = 0x804u, kTearClear = 0x808u;
+static volatile uintptr_t intf1;
+static volatile uint32_t mode, tearMask = 1u << 2, tearSeen;
+static volatile uint64_t phaseSum, phaseMax, phaseN, stormAt, stormN;
+static const uint64_t kMdssBase = 0x0ae00000ull, kMdssSize = 0x1000ull, kMdpBase = 0x0ae01000ull, kMdpSize = 0x1000ull;
+static const uint32_t kGicIntid = 32u + 83u, kMdssHwIntrStatus = 0x010u, kMdssIntrMdp = 1u << 0;
+static const uint32_t kMdpIntrEn = 0x010u, kMdpIntrStatus = 0x014u, kMdpIntrClear = 0x018u, kIntf1Vsync = 1u << 27;
+static volatile uintptr_t mdss, mdp;
+static volatile uint32_t state;   // 0 untried, 1 enabled, 2 off / failed
+static volatile uint32_t wanted, faulted, spurious;
+static volatile uint64_t irqs, lastAbs;
+static void (*volatile cb)(void *);
+static void *volatile cbCtx;
+static inline uint32_t rd(uintptr_t b, uint32_t o) { return *(volatile uint32_t *)(b + o); }
+static inline void wr(uintptr_t b, uint32_t o, uint32_t v) { *(volatile uint32_t *)(b + o) = v; __asm__ volatile("dsb sy" ::: "memory"); }
+static void disableHw() {
+    if (!mdp) return;
+    if (mode >= 2) { wr(intf1, kTearEn, 0); wr(intf1, kTearClear, tearMask); return; }
+    wr(mdp, kMdpIntrEn, rd(mdp, kMdpIntrEn) & ~kIntf1Vsync);
+    wr(mdp, kMdpIntrClear, kIntf1Vsync);
+}
+static void irq(void *) {
+    if (!mdss || !mdp || faulted) return;
+    if (mode >= 2) {
+        const uint32_t st = rd(intf1, kTearStatus);
+        const uint64_t now = mach_absolute_time();
+        if (!(st & tearMask)) {
+            if (__atomic_fetch_add(&spurious, 1u, __ATOMIC_RELAXED) > 50000u) { faulted = 1; disableHw(); }
+            return;
+        }
+        wr(intf1, kTearClear, st & tearMask);
+        uint64_t second = 0;
+        nanoseconds_to_absolutetime(1000000000ull, &second);
+        if (now - stormAt > second) { stormAt = now; stormN = 0; spurious = 0; }   // a clear that lands late may ring twice: not a fault over hours
+        stormN = stormN + 1;
+        if (stormN > 1000) { faulted = 2; disableHw(); return; }   // one a refresh is 120 a second
+        __atomic_store_n(&lastAbs, now, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&irqs, 1ull, __ATOMIC_RELAXED);
+        void (*f)(void *) = __atomic_load_n(&cb, __ATOMIC_ACQUIRE);
+        if (f) f(__atomic_load_n(&cbCtx, __ATOMIC_ACQUIRE));
+        return;
+    }
+    if (!(rd(mdss, kMdssHwIntrStatus) & kMdssIntrMdp)) {
+        if (__atomic_fetch_add(&spurious, 1u, __ATOMIC_RELAXED) > 50000u) { faulted = 1; disableHw(); }
+        return;
+    }
+    if (rd(mdp, kMdpIntrStatus) & kIntf1Vsync) {
+        wr(mdp, kMdpIntrClear, kIntf1Vsync);
+        __atomic_store_n(&lastAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+        __atomic_fetch_add(&irqs, 1ull, __ATOMIC_RELAXED);
+        void (*f)(void *) = __atomic_load_n(&cb, __ATOMIC_ACQUIRE);
+        if (f) f(__atomic_load_n(&cbCtx, __ATOMIC_ACQUIRE));
+    } else if (__atomic_fetch_add(&spurious, 1u, __ATOMIC_RELAXED) > 50000u) { faulted = 1; disableHw(); }
+}
+static bool ensure() {
+    if (state) return state == 1;
+    unsigned on = 0;
+    PE_parse_boot_argn("fvb", &on, sizeof(on));
+    if (on < 1 || on > 3 || !&armcpu_spi_attach) { state = 2; return false; }
+    if (on >= 2) {
+        intf1 = (uintptr_t)ml_io_map_unmappable(kIntf1Base, 0x1000, 0x7 /* VM_WIMG_IO */);
+        if (!intf1) { state = 2; printf("fuxi vblank: INTF_1 map failed\n"); return false; }
+        mode = on;
+        printf("fuxi vblank: INTF_1 tear: sel %x en %x vsync %x height %x wrc %x init %x cnt %x thr %x start %x rd %x wr %x line %x auto %x | irq en %x st %x\n",
+               rd(intf1, 0x280), rd(intf1, 0x284), rd(intf1, 0x288), rd(intf1, 0x28c), rd(intf1, 0x290), rd(intf1, 0x294), rd(intf1, 0x298),
+               rd(intf1, 0x29c), rd(intf1, 0x2a0), rd(intf1, 0x2a4), rd(intf1, 0x2a8), rd(intf1, 0x2b0), rd(intf1, 0x2b4),
+               rd(intf1, kTearEn), rd(intf1, kTearStatus));
+    }
+    mdss = (uintptr_t)ml_io_map_unmappable(kMdssBase, kMdssSize, 0x7 /* VM_WIMG_IO */);
+    mdp = (uintptr_t)ml_io_map_unmappable(kMdpBase, kMdpSize, 0x7 /* VM_WIMG_IO */);
+    if (!mdss || !mdp) { state = 2; printf("fuxi vblank: MDSS/MDP map failed\n"); return false; }
+    disableHw();   // masked and cleared until GopFramebuffer arms it
+    const IOReturn rc = armcpu_spi_attach(kGicIntid, false, irq, nullptr, nullptr, nullptr);
+    state = rc == kIOReturnSuccess ? 1 : 2;
+    printf("fuxi vblank: GIC SPI 83 (%s) attach rc=%x -> %s\n", mode >= 2 ? "INTF_1 tear read pointer" : "INTF_1 VSYNC", rc, state == 1 ? "on" : "off");
+    return state == 1;
+}
+}  // namespace fuxi_vblank
+
+extern "C" int sheng_dpu_vblank_register(void (*f)(void *), void *ctx) {
+    if (!fuxi_vblank::ensure()) return -1;
+    __atomic_store_n(&fuxi_vblank::cbCtx, ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&fuxi_vblank::cb, f, __ATOMIC_RELEASE);
+    return 0;
+}
+extern "C" void sheng_dpu_vblank_arm(bool enable) {
+    using namespace fuxi_vblank;
+    if (state != 1 || faulted) return;
+    const uint32_t want = enable ? 1u : 0u;
+    if (__atomic_exchange_n(&wanted, want, __ATOMIC_ACQ_REL) == want) return;
+    if (mode >= 2 && enable) { wr(intf1, kTearClear, tearMask); wr(intf1, kTearEn, tearMask); return; }
+    if (enable) { wr(mdp, kMdpIntrClear, kIntf1Vsync); wr(mdp, kMdpIntrEn, rd(mdp, kMdpIntrEn) | kIntf1Vsync); }
+    else disableHw();
+}
+extern "C" uint64_t sheng_dpu_vblank_last_abs(void) { return __atomic_load_n(&fuxi_vblank::lastAbs, __ATOMIC_ACQUIRE); }
+extern "C" uint64_t fuxi_vblank_irq_count(void) { return __atomic_load_n(&fuxi_vblank::irqs, __ATOMIC_RELAXED); }
+// The refresh a frame seen at `seen` (by polling) was taken at. Only fvb=3 answers with it; fvb=2 just measures how far apart they are.
+extern "C" uint64_t fuxi_te_time(uint64_t seen, uint64_t interval) {
+    using namespace fuxi_vblank;
+    const uint64_t te = __atomic_load_n(&lastAbs, __ATOMIC_ACQUIRE);
+    if (mode < 2 || state != 1 || faulted || !te || te > seen || seen - te > interval / 2) return seen;
+    const uint64_t d = seen - te;
+    phaseSum = phaseSum + d; phaseN = phaseN + 1;
+    if (d > phaseMax) phaseMax = d;
+    return mode == 3 ? te : seen;
+}
+// Every 5 s. The status bits come up whether enabled or not: which of them this panel raises, and, when the read pointer is not one of
+// them, the next best (write pointer 1, auto refresh done 0, then the others).
+extern "C" void fuxi_vblank_report(void) {
+    using namespace fuxi_vblank;
+    if (mode < 2 || state != 1) return;
+    const uint32_t raw = rd(intf1, kTearStatus);
+    tearSeen = tearSeen | raw;
+    uint64_t avg = 0, top = 0;
+    const uint64_t n = phaseN;
+    absolutetime_to_nanoseconds(n ? phaseSum / n : 0, &avg);
+    absolutetime_to_nanoseconds(phaseMax, &top);
+    printf("[fuxi-te] mode %u mask %x raw %x seen %x en %x spurious %u fault %u | seen after TE avg %u us max %u us n %u | cnt %x line %x\n", mode, tearMask, raw,
+           tearSeen, rd(intf1, kTearEn), spurious, faulted, (unsigned)(avg / 1000), (unsigned)(top / 1000), (unsigned)n, rd(intf1, 0x298), rd(intf1, 0x2b0));
+    phaseSum = 0; phaseMax = 0; phaseN = 0;
+    const uint32_t other = raw & ~tearMask;
+    if (other) wr(intf1, kTearClear, other);
+    if (!irqs && !faulted && tearSeen && !(tearSeen & tearMask)) {
+        const uint32_t pick = (tearSeen & 2u) ? 2u : (tearSeen & 1u) ? 1u : tearSeen & (0u - tearSeen);
+        if (wanted) wr(intf1, kTearEn, 0);
+        tearMask = pick;
+        wr(intf1, kTearClear, pick);
+        if (wanted) wr(intf1, kTearEn, pick);
+        printf("fuxi vblank: the read pointer bit never came, using bit mask %x\n", pick);
+    }
 }

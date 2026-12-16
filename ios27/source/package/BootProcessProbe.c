@@ -42,7 +42,7 @@ extern uint64_t recount_thread_time_mach(struct thread *thread);
 #define PROC_ALLPROCLIST (1U << 0)
 #define PROC_NOWAITTRANS (1U << 2)
 
-#define FUXI_TOP_CPU 5
+#define FUXI_TOP_CPU 10
 #define FUXI_TOP_MEM 5
 #define FUXI_WATCHED 8
 #define FUXI_PREV_SLOTS 512
@@ -367,7 +367,7 @@ scan_proc(proc_t p, void *arg)
 			}
 		}
 		const uint64_t delta = prev_thr_delta(tid, now_cpu, ctx->gen);
-		{
+		if (!(st & TH_IDLE)) {
 			const uint32_t cs = thread->c_switch;
 			unsigned slot = (unsigned)(tid * 2654435761u) % FUXI_CSW_SLOTS, probes = 0;
 			while (gCsw[slot].tid && gCsw[slot].tid != tid && probes++ < 16) slot = (slot + 1) % FUXI_CSW_SLOTS;
@@ -392,7 +392,7 @@ scan_proc(proc_t p, void *arg)
 				void *uth = get_bsdthread_info(thread); if (uth) { char tn[64] = ""; bsd_getthreadname(uth, tn); strlcpy(gSampBest[c].tn, tn, sizeof(gSampBest[c].tn)); }
 			}
 		}
-		if (delta) {
+		if (delta && !(st & TH_IDLE)) {
 			struct fuxi_cpu_row crow;
 			memset(&crow, 0, sizeof(crow));
 			strlcpy(crow.name, name ? name : "?", sizeof(crow.name));
@@ -456,6 +456,174 @@ scan_proc(proc_t p, void *arg)
 
 	insert_top_mem(ctx, name, pid, fp_bytes, total_thr);
 	return PROC_RETURNED;
+}
+
+/* claude 12-11: fuxi-tsim app mode samples SpringBoard and backboardd every ~24 ms while an app opens, to see what fills the
+ * 200-240 ms pause after the press highlight. Per process: main thread (first in task->threads) CPU time, state and syscall
+ * number, all threads' CPU time and how many are runnable. Read like scan_proc: task lock tried, no thread locks. */
+struct fuxi_tsim_proc { uint64_t main_cpu, proc_cpu, main_pc, main_lr; uint32_t main_state, running, slide; int32_t main_trap; int pid; };
+void fuxi_tsim_probe(struct fuxi_tsim_proc out[2]);
+
+static int
+tsim_scan(proc_t p, void *arg)
+{
+	struct fuxi_tsim_proc *out = (struct fuxi_tsim_proc *)arg;
+	const char *name = proc_best_name(p);
+	const int idx = !strcmp(name, "SpringBoard") ? 0 : !strcmp(name, "backboardd") ? 1 : -1;
+	if (idx < 0 || out[idx].pid) return PROC_RETURNED;
+	task_t task = proc_task(p);
+	if (!task || !task_lock_try(task)) return PROC_RETURNED;
+	struct fuxi_tsim_proc *o = &out[idx];
+	o->pid = proc_pid(p);
+	o->slide = task->task_shared_region_slide;
+	unsigned visited = 0;
+	thread_t thread;
+	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+		if (visited >= 256) break;
+		bool irq = ml_set_interrupts_enabled(false);
+		const unsigned st = (unsigned)thread->state;
+		const uint64_t cpu = recount_thread_time_mach(thread);
+		uint64_t pc = 0, lr = 0;
+		int64_t trap = 0;
+		if (!visited) {
+			arm_saved_state_t *upcb = thread->machine.upcb;
+			if (upcb && is_saved_state64(upcb)) {
+				pc = FUXI_STRIP_PC((uint64_t)get_saved_state_pc(upcb));
+				lr = FUXI_STRIP_PC((uint64_t)get_saved_state_lr(upcb));
+				trap = (int64_t)get_saved_state_reg(upcb, 16);
+			}
+		}
+		ml_set_interrupts_enabled(irq);
+		if (!visited) { o->main_cpu = cpu; o->main_state = st; o->main_trap = (int32_t)trap; o->main_pc = pc; o->main_lr = lr; }
+		o->proc_cpu += cpu;
+		if (st & TH_RUN) ++o->running;
+		++visited;
+	}
+	task_unlock(task);
+	return PROC_RETURNED;
+}
+
+void
+fuxi_tsim_probe(struct fuxi_tsim_proc out[2])
+{
+	memset(out, 0, 2 * sizeof(*out));
+	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, tsim_scan, out, NULL, NULL);
+}
+
+/* claude 12-15: while the screen stands still, which other process uses the CPU? All threads' CPU time per process since the previous
+ * call; the busiest one that is not SpringBoard, backboardd or the kernel, with its main thread's state. base=1 only stores the times. */
+struct fuxi_tsim_prev;
+struct fuxi_tsim_busy { char name[18]; int pid; uint64_t delta, main_pc, main_lr; uint32_t main_state, running, slide; int32_t main_trap; int base; struct fuxi_tsim_prev *prev; };
+struct fuxi_tsim_prev { int pid; uint64_t cpu; };   /* 1024 entries by pid, allocated by FuxiTouchProbe: kernel __DATA has no room */
+void fuxi_tsim_busiest(struct fuxi_tsim_busy *out, int base, struct fuxi_tsim_prev *prev);
+
+static int
+tsim_busy_scan(proc_t p, void *arg)
+{
+	struct fuxi_tsim_busy *out = (struct fuxi_tsim_busy *)arg;
+	const int pid = proc_pid(p);
+	const char *name = proc_best_name(p);
+	if (pid <= 0 || !strcmp(name, "SpringBoard") || !strcmp(name, "backboardd")) return PROC_RETURNED;
+	task_t task = proc_task(p);
+	if (!task || !task_lock_try(task)) return PROC_RETURNED;
+	uint64_t total = 0, pc = 0, lr = 0;
+	int64_t trap = 0;
+	unsigned visited = 0, running = 0, mst = 0;
+	const unsigned slide = task->task_shared_region_slide;
+	thread_t thread;
+	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+		if (visited >= 256) break;
+		bool irq = ml_set_interrupts_enabled(false);
+		const unsigned st = (unsigned)thread->state;
+		total += recount_thread_time_mach(thread);
+		if (!visited) {
+			mst = st;
+			arm_saved_state_t *upcb = thread->machine.upcb;
+			if (upcb && is_saved_state64(upcb)) {
+				pc = FUXI_STRIP_PC((uint64_t)get_saved_state_pc(upcb));
+				lr = FUXI_STRIP_PC((uint64_t)get_saved_state_lr(upcb));
+				trap = (int64_t)get_saved_state_reg(upcb, 16);
+			}
+		}
+		ml_set_interrupts_enabled(irq);
+		if (st & TH_RUN) ++running;
+		++visited;
+	}
+	task_unlock(task);
+	const unsigned k = (unsigned)pid & 1023;
+	const uint64_t delta = (!out->base && out->prev[k].pid == pid && total > out->prev[k].cpu) ? total - out->prev[k].cpu : 0;
+	out->prev[k].pid = pid;
+	out->prev[k].cpu = total;
+	if (delta > out->delta) {
+		strlcpy(out->name, name, sizeof(out->name));
+		out->pid = pid; out->delta = delta; out->main_pc = pc; out->main_lr = lr; out->main_trap = (int32_t)trap;
+		out->main_state = mst; out->running = running; out->slide = slide;
+	}
+	return PROC_RETURNED;
+}
+
+void
+fuxi_tsim_busiest(struct fuxi_tsim_busy *out, int base, struct fuxi_tsim_prev *prev)
+{
+	memset(out, 0, sizeof(*out));
+	out->base = base;
+	out->prev = prev;
+	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, tsim_busy_scan, out, NULL, NULL);
+}
+
+/* claude 12-15: the screen has stood still for ~200 ms while an app opens: print the user stacks of the threads that could hold it up
+ * (Safari and its WebKit processes, SpringBoard, backboardd; up to 8 threads each), read after the scan with no lock held. */
+struct fuxi_stk_row { char name[18]; int pid; unsigned idx, slide; int32_t trap; uint64_t pc, lr, fp; };
+struct fuxi_stk_ctx { unsigned n; struct fuxi_stk_row row[32]; };
+void fuxi_tsim_stacks(unsigned app, struct fuxi_stk_ctx *ctx);
+
+static int
+tsim_stack_scan(proc_t p, void *arg)
+{
+	struct fuxi_stk_ctx *ctx = (struct fuxi_stk_ctx *)arg;
+	const char *name = proc_best_name(p);
+	if (strcmp(name, "MobileSafari") && strncmp(name, "com.apple.WebKit", 16) && strcmp(name, "SpringBoard") &&
+	    strcmp(name, "backboardd")) return PROC_RETURNED;
+	task_t task = proc_task(p);
+	if (!task || !task_lock_try(task)) return PROC_RETURNED;
+	unsigned idx = 0;
+	thread_t thread;
+	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+		if (idx >= 8 || ctx->n >= 32) break;
+		struct fuxi_stk_row *o = &ctx->row[ctx->n];
+		bool irq = ml_set_interrupts_enabled(false);
+		arm_saved_state_t *upcb = thread->machine.upcb;
+		const bool ok = upcb && is_saved_state64(upcb);
+		if (ok) {
+			o->pc = FUXI_STRIP_PC((uint64_t)get_saved_state_pc(upcb));
+			o->lr = FUXI_STRIP_PC((uint64_t)get_saved_state_lr(upcb));
+			o->fp = (uint64_t)get_saved_state_fp(upcb);
+			o->trap = (int32_t)get_saved_state_reg(upcb, 16);
+		}
+		ml_set_interrupts_enabled(irq);
+		/* workqueue threads parked in the kernel (368) wait for nothing in particular */
+		if (ok && (o->trap != 368 || !idx)) {
+			strlcpy(o->name, name, sizeof(o->name));
+			o->pid = proc_pid(p); o->idx = idx; o->slide = task->task_shared_region_slide;
+			++ctx->n;
+		}
+		++idx;
+	}
+	task_unlock(task);
+	return PROC_RETURNED;
+}
+
+void
+fuxi_tsim_stacks(unsigned app, struct fuxi_stk_ctx *ctx)
+{
+	memset(ctx, 0, sizeof(*ctx));
+	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, tsim_stack_scan, ctx, NULL, NULL);
+	for (unsigned i = 0; i < ctx->n; ++i) {
+		const struct fuxi_stk_row *o = &ctx->row[i];
+		printf("[fuxi-stk] app %u %s[%d] t%u slide=0x%x trap %d pc %llx lr %llx\n", app, o->name, o->pid, o->idx, o->slide, o->trap,
+		    (unsigned long long)o->pc, (unsigned long long)o->lr);
+		fuxi_print_user_stack(o->name, o->pid, o->fp);
+	}
 }
 
 void fuxi_stall_diag_tick(unsigned sec);
@@ -542,7 +710,7 @@ fuxi_stall_diag_tick(unsigned sec)
 		if (w->fx[0]) {
 			printf("[fuxi-ui]   %s[%d] %s\n", kWatchedProcs[i], w->pid, w->fx);
 		}
-		if (w->main_fp && w->main_trap == -47) {
+		if (w->main_fp && (w->main_trap == -47 || w->main_trap == 515 || w->main_trap == 544)) {   // 12-11: also ulock_wait (515) and ulock_wait2 (544), SpringBoard at the Apple logo with CommCenter on
 			fuxi_print_user_stack(kWatchedProcs[i], w->pid, w->main_fp);
 		}
 		if (gSnap.gen > 1 && w->has_hot) {

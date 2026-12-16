@@ -1,0 +1,30 @@
+From 6d1afb050c89973ba39166f855cbe696bf6b5df6 Mon Sep 17 00:00:00 2001
+From: root <root@LAPTOP-3G74F2B6.localdomain>
+Date: Tue, 8 Dec 2026 20:19:56 +0900
+Subject: [PATCH] hwdt: fuxi-auto-fb=<s> also stops the Gunyah pings at s+15
+ from the timer ISR (fastboot even when all threads stall)
+
+---
+ package/FuxiHwdt.inc.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/package/FuxiHwdt.inc.c b/package/FuxiHwdt.inc.c
+index 8d744e7..cce53f6 100755
+--- a/package/FuxiHwdt.inc.c
++++ b/package/FuxiHwdt.inc.c
+@@ -158,6 +158,12 @@ static void fuxi_hwdt_start(void) {
+   if (secs < 5) return;
+   if (secs > 32) secs = 32;   // Gunyah reserves values above 0x8000 ms
+   (void)PE_parse_boot_argn("fuxi-hwdt-test", &fuxi_hwdt_test, sizeof(fuxi_hwdt_test));
++  // ios27 12-08: fuxi-auto-fb=<s> (HidInputProbe reboots to fastboot from a kernel thread) also gets an ISR backstop here: the
++  // t=55 s hang stalls every thread, so 15 s after that deadline the timer ISR stops pinging and Gunyah bites into fastboot.
++  if (!fuxi_hwdt_test) {
++    unsigned auto_fb = 0;
++    if (PE_parse_boot_argn("fuxi-auto-fb", &auto_fb, sizeof(auto_fb)) && auto_fb >= 30) fuxi_hwdt_test = auto_fb + 15;
++  }
+   if (!PE_parse_boot_argn("fuxi-hwdt-bark", &fuxi_hwdt_bark, sizeof(fuxi_hwdt_bark))) fuxi_hwdt_bark = 1;
+   (void)PE_parse_boot_argn("fuxi-hwdt-boot", &fuxi_hwdt_boot, sizeof(fuxi_hwdt_boot));
+   // ios27 12-08: on by default (15 s, bark 1): the t=55 s hang keeps CPU0's timer ISR feeding Gunyah while every thread stalls,
+-- 
+2.53.0
+

@@ -1,0 +1,62 @@
+From 2a65103ffe45857d2e09b37841a6a6947badff85 Mon Sep 17 00:00:00 2001
+From: "Claude (fuxi)" <claude-fuxi@localhost>
+Date: Tue, 8 Dec 2026 12:44:29 +0900
+Subject: [PATCH] haptics step 1: restore acoustic-id 8023 + /product/haptics,
+ take out VirtualAudio cinematic-recording throw
+
+- profile.toml: [adt.product.audio.u32] acoustic-id = 8023 and round 94 [adt.product.haptics.u32] (closed-loop, 3rd-party, power-control 2)
+- board.toml: round 94 speaker-protection fixups (0x1460b4, 0x10e6e4, 0x35ae74, 0x173350) back; new VirtualAudio 0x31c354
+  ldrb w0 -> mov w0,#0 so the (acoustic-id >> 4) > 500 spatial/cinematic capability query is false and RoutingSettings_N71
+  0x395c54 returns its nullptr subport instead of throwing cinematicRecordingDSPList (0x395e10).
+---
+ board.toml                                       | 10 ++++++++++
+ os-profiles/ios-27.0.1-24A446-v57ap/profile.toml | 12 ++++++++++++
+ 2 files changed, 22 insertions(+)
+
+diff --git a/board.toml b/board.toml
+index afa10b2..8fc11eb 100644
+--- a/board.toml
++++ b/board.toml
+@@ -113,6 +113,16 @@ text_fixups = [
+   # routed to the speaker without protection (audiomxd crash loop, stuck Apple logo). Its branch to that path (0x173350 cbnz) is removed.
+   # round 62: with the check skipped, Playback then demands HAL-owned read-only volume (kHardwareOnlyReadOnly, the HAL speaker protection's
+   # volume mode) and throws a precondition failure; that comparison's branch to the throw (0x1464e0 b.ne) is removed too.
++  # fuxi haptics step 1 (Claude 2026-12-08): with acoustic-id 8023 back, the four speaker-protection fixups above are restored as in round 94.
++  "VirtualAudio,1460b4,73170036,1f2003d5",
++  "VirtualAudio,10e6e4,000600b7,30000014",
++  "VirtualAudio,35ae74,c0010036,1f2003d5",
++  "VirtualAudio,173350,801d0035,1f2003d5",
++  # VirtualAudio 0x31c330 caches "spatial/cinematic recording capable" = helper() && (acoustic-id >> 4) > 500; 8023 >> 4 = 501, so with
++  # acoustic-id 8023 RoutingSettings_N71 (0x395c54, called from 0x1a13f0) builds the spatial-recording subport and throws
++  # "cinematicRecordingDSPList && Need a valid DSP config for spatial recording" (0x395e10, the round 94 silence). Its cached load
++  # (0x31c354 ldrb w0,[x19,#0x590]) becomes mov w0,#0: all three callers take Apple's "not capable" path (subport nullptr).
++  "VirtualAudio,31c354,60425639,00008052",
+   # merged from Mrioosts/UniXNU-fuxi (549ed16, f11809b): the keyboard's dictation availability notification loop
+   # (100% CPU / 1 GB on every keyboard open). UIKitCore -[UIKeyboardInputModeController isDictationLanguageEnabled:]: tbnz -> b.
+   "dyld_shared_cache_arm64e.01,4c8e65c,17010037,08000014",
+diff --git a/os-profiles/ios-27.0.1-24A446-v57ap/profile.toml b/os-profiles/ios-27.0.1-24A446-v57ap/profile.toml
+index 01be86e..8fe0a33 100644
+--- a/os-profiles/ios-27.0.1-24A446-v57ap/profile.toml
++++ b/os-profiles/ios-27.0.1-24A446-v57ap/profile.toml
+@@ -74,6 +74,18 @@ amfi-only-platform-code = 1
+ [adt.product.bytes]
+ "product-id" = "17af4e7fd5db10aeff272d7e6f43e9e8cb96c1ad"
+ 
++# fuxi haptics step 1 (Claude 2026-12-08): /product/audio acoustic-id, MobileGestalt's AcousticID (round 47). VirtualAudio reads its tuning
++# directory from it (/System/Library/Audio/Tunings/AID8023, the only one on 24A446) and the Actuator VAD's graphs with it. Removed in
++# 7a8675f because of the cinematicRecordingDSPList throw; board.toml's VirtualAudio 0x31c354 fixup now takes that path out.
++[adt.product.audio.u32]
++"acoustic-id" = 8023
++
++# fuxi round 94: /product/haptics so MobileGestalt answers DeviceSupportsHaptics=true and CoreHaptics/VirtualAudio routes to Actuator.
++[adt.product.haptics.u32]
++"closed-loop" = 1
++"supports-3rd-party-haptics" = 1
++"power-control-features" = 2
++
+ 
+ [payload.adt]
+ "chip_id" = "8150"
+-- 
+2.53.0
+

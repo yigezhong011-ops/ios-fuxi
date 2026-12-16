@@ -1,0 +1,99 @@
+diff --git a/scripts/build-fuxi-legacy-display-27.py b/scripts/build-fuxi-legacy-display-27.py
+index 00cf9e8..6faf0f0 100644
+--- a/scripts/build-fuxi-legacy-display-27.py
++++ b/scripts/build-fuxi-legacy-display-27.py
+@@ -86,6 +86,10 @@ PROTOTYPES = {
+     'validateSwap': 'bool validateSwap(const OriginalLegacySwapRequest *)',
+     'getRefreshAttributes': 'bool getRefreshAttributes(uint64_t *,bool)',
+     'collectCompletionReports': 'IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0',
++    'setNotifyTagMaskGated': 'IOReturn setNotifyTagMaskGated(uint32_t,void *,uint32_t)=0',
++    'setFrameInfoNotificationState': 'IOReturn setFrameInfoNotificationState(void *,bool)=0',
++    'doSwapInfoNotify': 'IOReturn doSwapInfoNotify(void *,const void *)=0',
++    'finfoSupportIOSharedQueue': 'bool finfoSupportIOSharedQueue()',
+     'applyStateRequest': 'int applyStateRequest(OriginalLegacyStateRequest *,bool)',
+     'cancelSwapsAfterTimeout': 'bool cancelSwapsAfterTimeout()',
+     'create_default_fb_surface': 'void create_default_fb_surface()',
+@@ -115,6 +119,8 @@ static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},
+ #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
+ #define NATIVE_LEGACY_DEFAULT_SURFACE 1
+ #define NATIVE_LEGACY_CANCEL_SWAPS 1
++#define NATIVE_LEGACY_FRAME_INFO 1
++extern "C" void native_legacy_swap_info_dispatch(void *display,void *blob);
+ static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
+ {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
+  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
+diff --git a/scripts/legacy-display-24A446-v57ap.json b/scripts/legacy-display-24A446-v57ap.json
+index 39c1c07..7765ac8 100644
+--- a/scripts/legacy-display-24A446-v57ap.json
++++ b/scripts/legacy-display-24A446-v57ap.json
+@@ -1537,16 +1537,17 @@
+   "validateSwap": 313,
+   "getRefreshAttributes": 319,
+   "collectCompletionReports": 358,
++  "setNotifyTagMaskGated": 214,
++  "setFrameInfoNotificationState": 324,
++  "doSwapInfoNotify": 325,
++  "finfoSupportIOSharedQueue": 357,
+   "applyStateRequest": 375,
+   "create_default_fb_surface": 316,
+   "cancelSwapsAfterTimeout": 366
+  },
+  "leaves": [
+-  214,
+   257,
+   258,
+-  324,
+-  325,
+   359
+  ],
+  "bindings": {
+@@ -1561,6 +1562,7 @@
+   "_native_legacy_surface_format": "0xfffffe000a332bf0",
+   "_native_legacy_surface_planes": "0xfffffe000a332c5c",
+   "_native_legacy_vsync_notify": "0xfffffe000a190d94",
++  "_native_legacy_swap_info_dispatch": "0xfffffe000a190fb4",
+   "_native_legacy_set_refresh_properties": "0xfffffe000a194f68",
+   "_native_legacy_surface_create": "0xfffffe000a3444c8",
+   "_native_legacy_surface_allocate": "0xfffffe000a32eec4"
+@@ -1812,9 +1814,9 @@
+    "opaque213_229343",
+    "Ev"
+   ],
+-  "opaque214": [
+-   "opaque214_170871",
+-   "Ev"
++  "setNotifyTagMaskGated": [
++   "setNotifyTagMaskGated_151201",
++   "EjPvj"
+   ],
+   "opaque215": [
+    "opaque215_385862",
+@@ -2248,13 +2250,13 @@
+    "opaque323_100991",
+    "Ev"
+   ],
+-  "opaque324": [
+-   "opaque324_212633",
+-   "Ev"
++  "setFrameInfoNotificationState": [
++   "setFrameInfoNotificationState_111731",
++   "EPvb"
+   ],
+-  "opaque325": [
+-   "opaque325_104689",
+-   "Ev"
++  "doSwapInfoNotify": [
++   "doSwapInfoNotify_187104",
++   "EPvPKv"
+   ],
+   "opaque326": [
+    "opaque326_144138",
+@@ -2380,7 +2382,7 @@
+    "opaque356_313714",
+    "Ev"
+   ],
+-  "opaque357": [
++  "finfoSupportIOSharedQueue": [
+    "opaque357_105345",
+    "Ev"
+   ],

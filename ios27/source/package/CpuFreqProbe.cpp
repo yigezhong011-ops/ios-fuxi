@@ -43,6 +43,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
+#include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <string.h>
 #include "AppsSmmuLock.h"
@@ -105,6 +106,8 @@ volatile uint32_t native_cpufreq_count;
 // fuxi: every one of these is linked into the fuxi kernel, so they are strong references (no &sym checks below).
 extern volatile uint32_t native_adreno_method_stats[20][4];
 extern volatile uint32_t native_hid_input_events[8];
+// fuxi: FuxiTouchProbe.cpp's publish() adds 2 per touch frame; NativeHidInput's event [6] never moves on iOS 27 (FTS path).
+extern volatile uint32_t native_touch_seq __attribute__((weak_import));
 extern volatile int32_t native_keyboard_hid_stats[6];
 extern volatile uint32_t native_thermal_info[9];
 extern volatile uint32_t native_thermal_over[3];
@@ -206,6 +209,8 @@ void voteDomain(unsigned d) {
 
 struct Levels;
 static volatile bool gDisplayPowered = true;
+static volatile uint32_t gGovWakeSeq;
+static volatile uint32_t gGovWantInputWake;
 static uint8_t gL3Index[kLutEntries];
 static uint32_t gL3KHz[kLutEntries];
 static unsigned gL3Count;
@@ -290,7 +295,7 @@ bool gThermalLegacy = false;
 bool gComfortCap = true;   // fuxi: cpufreq-comfort (thermalCapPercent handheld ceiling on top of the ACK policy)
 bool gEShedEnabled = true;
 unsigned gGoldShedMode = 1u;
-bool gD2ShedTurbo = false;
+bool gD2ShedTurbo = true;
 uint32_t gAppliedRecMask = SHENG_CPU_MASK_ALL;
 uint32_t gD1LmhCapKHz = 2323200u;
 int gMemThermalActive = 0;
@@ -707,11 +712,12 @@ bool boostAdmitted(unsigned d, uint64_t nowNs, uint32_t stateKHz, uint32_t voted
 }
 
 // Monotonic active thermal cap (% of non-turbo max) tuned for compact handheld thermal comfort (fuxi):
-// 100% below 70 C (unless over_any -> 75%), linearly ramping 100% -> 55% across 70..85 C and clamped to 50% at >= 85 C.
+// 100% below 80 C (unless over_any -> 75%), linearly ramping 100% -> 55% across 80..95 C and clamped to 50% at >= 95 C.
+int32_t gComfortStartMc = 80000;  // fuxi: cpufreq-comfort=<C> (>= 50) moves the ramp start; 1 = 80 C, 0 = off
 uint32_t thermalCapPercent(int32_t mc, bool overAny) {
     if (mc == kThermalNone) return 100u;
-    if (mc >= 85000) return 50u;
-    if (mc >= 70000) return 100u - (uint32_t)(((uint64_t)(mc - 70000) * 45ull) / 15000ull);
+    if (mc >= gComfortStartMc + 15000) return 50u;
+    if (mc >= gComfortStartMc) return 100u - (uint32_t)(((uint64_t)(mc - gComfortStartMc) * 45ull) / 15000ull);
     return overAny ? 75u : 100u;
 }
 
@@ -771,7 +777,7 @@ void governorThread(void *, wait_result_t) {
     // events ([4], [5]; strictly excluding [3] which is NativeHidInput's 1 s periodic idle tick) and keyboard/touchpad
     // pointer/mouse/scroll HID input reports (native_keyboard_hid_stats[1] from KeyboardCover.cpp).
     auto hidActivity = [&]() -> uint32_t {
-        uint32_t count = native_hid_input_events[6];
+        uint32_t count = native_hid_input_events[6] + (&native_touch_seq ? native_touch_seq : 0);
         if (gHidBoost) {
             count += native_hid_input_events[4] + native_hid_input_events[5];
             count += static_cast<uint32_t>(native_keyboard_hid_stats[1]);
@@ -794,7 +800,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t fullVote[3] = {}, fullState[3] = {};   // sums of MHz over the windows counted in full
     uint32_t memTier = 0;
     uint64_t memDownNs = 0;
-    bool fastPoll = false;
+    bool fastPoll = false, prevBoost = false;
     ShengThermalBoostSnapshot lastValidTsnap = {};
     bool haveLastValidTsnap = false;
     uint64_t d1ClipHoldNs = 0, d1ActiveHoldNs = 0;
@@ -802,7 +808,24 @@ void governorThread(void *, wait_result_t) {
     uint32_t curRecMask = SHENG_CPU_MASK_ALL;
     for (;;) {
         const bool dispSleep = !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
-        IOSleep(dispSleep ? 100 : (fastPoll ? 8 : 16));
+        const uint32_t sleepMs = dispSleep ? 100u : (fastPoll ? 8u : 16u);
+        if (!dispSleep && !prevBoost && boostAbs) {   // upstream 2d715f4: wake on input instead of finishing the poll sleep
+            const uint32_t seenWake = __atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&gGovWantInputWake, 1u, __ATOMIC_SEQ_CST);
+            if (hidActivity() != hidCount) {
+                __atomic_store_n(&gGovWantInputWake, 0u, __ATOMIC_RELEASE);
+            } else {
+                assert_wait_timeout((event_t)&gGovWakeSeq, THREAD_UNINT, sleepMs, kMillisecondScale);
+                if (__atomic_load_n(&gGovWakeSeq, __ATOMIC_ACQUIRE) != seenWake || hidActivity() != hidCount) {
+                    clear_wait(current_thread(), THREAD_AWAKENED);
+                } else {
+                    thread_block(THREAD_CONTINUE_NULL);
+                }
+                __atomic_store_n(&gGovWantInputWake, 0u, __ATOMIC_RELEASE);
+            }
+        } else {
+            IOSleep(sleepMs);
+        }
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
@@ -830,6 +853,7 @@ void governorThread(void *, wait_result_t) {
         const bool framing = displayOn && t < frameEnd;
         if (framing) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
         const bool boost = displayOn && t < boostEnd;
+        prevBoost = boost;
         uint64_t busy[3] = {};   // per mille of the busiest CPU
         uint32_t cpuBusy[kCpus] = {};
         for (unsigned c = 0; c < kCpus; ++c) {
@@ -1004,7 +1028,9 @@ void governorThread(void *, wait_result_t) {
                     }
                     // fuxi handheld comfort ceiling (70..85 C -> 100..55%, 50% at >= 85 C) layered under the ACK curve:
                     // a phone shell has no tablet-sized heat spreader. cpufreq-comfort=0 leaves only the upstream curve.
-                    if (gComfortCap) {
+                    // Allow Prime X3 (d2) touch-boost bursts up to 85 C to clear SpringBoard app-launch CPU stalls;
+                    // sustained non-boost load still obeys the 70 C comfort cap and upstream hardware thermal curve.
+                    if (gComfortCap && !(d == 2 && boost && capSnap->cpu_mc[2] < 85000)) {
                         const uint32_t pct = thermalCapPercent(capSnap->cpu_mc[d], false);
                         if (pct < 100u) {
                             uint64_t comfortKHz = (uint64_t)l.khz[nonTurboMax] * pct / 100ull;
@@ -1256,16 +1282,29 @@ extern "C" void sheng_cpufreq_poll(void) {
 
 extern "C" void fuxi_cpufreq_display_power(bool on) {
     __atomic_store_n(&gDisplayPowered, on, __ATOMIC_RELEASE);
+    if (on) {
+        __atomic_fetch_add(&gGovWakeSeq, 1u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gGovWakeSeq);
+    }
+}
+
+extern "C" void fuxi_cpufreq_wake(void) {
+    if (!__atomic_load_n(&gGovWantInputWake, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_exchange_n(&gGovWantInputWake, 0u, __ATOMIC_ACQ_REL)) {
+        __atomic_fetch_add(&gGovWakeSeq, 1u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gGovWakeSeq);
+    }
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    // fuxi handheld defaults kept (boost 350 ms, frame 180 ms / 50 %, boost max 75 C); the R12 knobs use upstream defaults
+    // fuxi handheld defaults (boost 750 ms, frame 250 ms / 65 %, comfort 80 C, boost max 85 C); the R12 knobs use upstream defaults
     // (Prime framing floor 100 %, E-shed on, edge-gold-lmh-shed=1, d1 LMh cap 2323.2 MHz).
-    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 350, frameMs = 180, framePct = 50, primeFramePct = 100, hidBoost = 1;
-    unsigned boostEn = 0, boostMaxC = 75, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
+    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 750, frameMs = 250, framePct = 65, primeFramePct = 100, hidBoost = 1;
+    unsigned boostEn = 1, boostMaxC = 85, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 1;
     unsigned comfort = 1;
     PE_parse_boot_argn("cpufreq-comfort", &comfort, sizeof(comfort));
     gComfortCap = (comfort != 0);
+    if (comfort >= 50 && comfort <= 95) gComfortStartMc = (int32_t)comfort * 1000;
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
     PE_parse_boot_argn("cpufreq-min", &minMHz, sizeof(minMHz));

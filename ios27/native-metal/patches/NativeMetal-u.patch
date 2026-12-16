@@ -1,0 +1,818 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+index d41c42f..b6124d1 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -237,6 +237,8 @@ enum class AirArgKind : uint8_t {
+     RenderTargetInput,
+     ArgumentBuffer,
+     VisibleFunctionTable,
++    AmplificationId,
++    AmplificationCount,
+ };
+ 
+ enum class AirInterpMode : uint8_t {
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+index 49eb743..7701a8a 100644
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -176,6 +176,10 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+             arg.kind = AirArgKind::BaseVertex;
+         } else if (key == "air.base_instance") {
+             arg.kind = AirArgKind::BaseInstance;
++        } else if (key == "air.amplification_id") {
++            arg.kind = AirArgKind::AmplificationId;
++        } else if (key == "air.amplification_count") {
++            arg.kind = AirArgKind::AmplificationCount;
+         } else if (key == "air.position") {
+             arg.kind = AirArgKind::Position;
+         } else if (key == "air.vertex_input") {
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index a9dc6e6..4352b51 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1724,6 +1724,13 @@ private:
+             case AirArgKind::BaseInstance:
+                 av.ssa = cast_sysval_to_type(nir_load_base_instance(&b_), tid);
+                 break;
++            // One view per draw: the driver reports no vertex amplification beyond a count of 1.
++            case AirArgKind::AmplificationId:
++                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 0), tid);
++                break;
++            case AirArgKind::AmplificationCount:
++                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 1), tid);
++                break;
+             case AirArgKind::Position:
+                 av.ssa = cast_sysval_to_type(nir_load_frag_coord(&b_), tid);
+                 break;
+@@ -2264,6 +2271,20 @@ private:
+             if (c.opcode == 10u && c.type_id < cur_mod_->types.size() &&
+                 cur_mod_->types[c.type_id].kind == TypeKind::Pointer) {
+                 AirVal zv = make_zero_val(c.type_id);
++                // fuxi: the Metal 3.2+ compilers (metalfe-32023) write a constexpr sampler as a constant pointer: bit 63 is the mark, the
++                // low bits are the old @__air_sampler_state word, and a field at its default (no compare, lod 0..max) is left zero.
++                // Taken for a null pointer, every sample went through the unbound sampler slot 0 (Douyin's video was one flat colour).
++                if (cur_mod_->types[c.type_id].addr_space == 2u) {
++                    const AirConstant *ic = cur_mod_->lookup_constant(&fn, c.elems[0]);
++                    const uint64_t raw = ic && ic->kind == ValueKind::ConstInt ? ic->int_val : 0ull;
++                    if (raw >> 63) {
++                        uint64_t w = raw & ~(1ull << 63);
++                        if (((w >> 16) & 0xFull) == 0ull) w |= 8ull << 16;
++                        if (((w >> 40) & 0xFFFFull) == 0ull) w |= 0x7bffull << 40;
++                        PointerRef pr = inline_sampler_ptr(w, 0ull, "__air_sampler_state", zv.ptr.pointee_tid);
++                        if (pr.kind == PtrKind::InlineSampler) {zv.ptr = pr; zv.is_ptr = true; return zv;}
++                    }
++                }
+                 zv.ptr.is_null_or_dead_const = true;
+                 return zv;
+             }
+@@ -2292,6 +2313,60 @@ private:
+         return make_zero_val(c.type_id);
+     }
+ 
++    // One bindless slot [176..191] per distinct constexpr sampler state of the stage.
++    PointerRef inline_sampler_ptr(uint64_t raw0, uint64_t raw1, const std::string &name, uint32_t pointee) {
++        const std::pair<uint64_t, uint64_t> raw_key{raw0, raw1};
++        uint32_t slot = 0;
++        uint32_t stage_idx = 0;
++        if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
++            slot = rkit->second;
++            stage_idx = slot - 176u;
++        } else {
++            stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
++            if (stage_idx >= 16u) {
++                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
++                     "shader exceeds 16 distinct inline constexpr sampler slots (176..191)");
++                return PointerRef{};
++            }
++            slot = 176u + stage_idx;
++            inline_sampler_slot_by_raw_[raw_key] = slot;
++
++            NmAirInlineSamplerInfo si{};
++            si.desc_slot = slot;
++            si.desc_set = stage_desc_set();
++            si.address_s = static_cast<uint32_t>(raw0 & 0x7u);
++            si.address_t = static_cast<uint32_t>((raw0 >> 3) & 0x7u);
++            si.address_r = static_cast<uint32_t>((raw0 >> 6) & 0x7u);
++            si.mag_filter = static_cast<uint32_t>((raw0 >> 9) & 0x3u);
++            si.min_filter = static_cast<uint32_t>((raw0 >> 11) & 0x3u);
++            si.mip_filter = static_cast<uint32_t>((raw0 >> 13) & 0x3u);
++            si.unnormalized_coords = static_cast<uint32_t>((raw0 >> 15) & 0x1u);
++            si.compare_func = static_cast<uint32_t>((raw0 >> 16) & 0xFu);
++            si.max_anisotropy = static_cast<uint32_t>(((raw0 >> 20) & 0xFu) + 1u);
++            si.lod_min = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
++            si.lod_max = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
++            si.border_color = static_cast<uint32_t>((raw0 >> 56) & 0x3u);
++            si.raw_state[0] = raw0;
++            si.raw_state[1] = raw1;
++            std::snprintf(si.global_name, sizeof(si.global_name), "%s", name.c_str());
++            meta_.inline_samplers.push_back(si);
++
++            AirArgMeta fake_arg{};
++            fake_arg.location_index = stage_idx;
++            fake_arg.address_space = 2;
++            fake_arg.arg_name = name;
++            record_binding(NM_AIR_BIND_INLINE_SAMPLER, fake_arg, slot);
++        }
++
++        PointerRef pr;
++        pr.kind = PtrKind::InlineSampler;
++        pr.metal_index = stage_idx;
++        pr.desc_slot = slot;
++        pr.pointee_tid = pointee;
++        pr.byte_offset = nir_imm_int(&b_, 0);
++        return pr;
++    }
++
+     PointerRef materialize_global_ptr(uint32_t val_id, const AirGlobalVar &gv) {
+         auto fc_it = cur_mod_->global_to_fc_index.find(val_id);
+         if (fc_it != cur_mod_->global_to_fc_index.end()) {
+@@ -2326,56 +2401,8 @@ private:
+                     raw1 = static_cast<uint64_t>(words[2]) | (static_cast<uint64_t>(words[3]) << 32);
+                 }
+             }
+-            const std::pair<uint64_t, uint64_t> raw_key{raw0, raw1};
+-            uint32_t slot = 0;
+-            uint32_t stage_idx = 0;
+-            if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
+-                slot = rkit->second;
+-                stage_idx = slot - 176u;
+-            } else {
+-                stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
+-                if (stage_idx >= 16u) {
+-                    fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+-                         "shader exceeds 16 distinct inline constexpr sampler slots (176..191)");
+-                    return PointerRef{};
+-                }
+-                slot = 176u + stage_idx;
+-                inline_sampler_slot_by_raw_[raw_key] = slot;
+-
+-                NmAirInlineSamplerInfo si{};
+-                si.desc_slot = slot;
+-                si.desc_set = stage_desc_set();
+-                si.address_s = static_cast<uint32_t>(raw0 & 0x7u);
+-                si.address_t = static_cast<uint32_t>((raw0 >> 3) & 0x7u);
+-                si.address_r = static_cast<uint32_t>((raw0 >> 6) & 0x7u);
+-                si.mag_filter = static_cast<uint32_t>((raw0 >> 9) & 0x3u);
+-                si.min_filter = static_cast<uint32_t>((raw0 >> 11) & 0x3u);
+-                si.mip_filter = static_cast<uint32_t>((raw0 >> 13) & 0x3u);
+-                si.unnormalized_coords = static_cast<uint32_t>((raw0 >> 15) & 0x1u);
+-                si.compare_func = static_cast<uint32_t>((raw0 >> 16) & 0xFu);
+-                si.max_anisotropy = static_cast<uint32_t>(((raw0 >> 20) & 0xFu) + 1u);
+-                si.lod_min = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
+-                si.lod_max = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
+-                si.border_color = static_cast<uint32_t>((raw0 >> 56) & 0x3u);
+-                si.raw_state[0] = raw0;
+-                si.raw_state[1] = raw1;
+-                std::snprintf(si.global_name, sizeof(si.global_name), "%s", gv.name.c_str());
+-                meta_.inline_samplers.push_back(si);
+-
+-                AirArgMeta fake_arg{};
+-                fake_arg.location_index = stage_idx;
+-                fake_arg.address_space = 2;
+-                fake_arg.arg_name = gv.name;
+-                record_binding(NM_AIR_BIND_INLINE_SAMPLER, fake_arg, slot);
+-            }
+-
+-            PointerRef pr;
+-            pr.kind = PtrKind::InlineSampler;
+-            pr.metal_index = stage_idx;
+-            pr.desc_slot = slot;
+-            pr.pointee_tid = gv.value_type_id;
+-            pr.byte_offset = nir_imm_int(&b_, 0);
+-
++            PointerRef pr = inline_sampler_ptr(raw0, raw1, gv.name, gv.value_type_id);
++            if (pr.kind != PtrKind::InlineSampler) return PointerRef{};
+             const_global_ptrs_[gkey] = pr;
+             return pr;
+         }
+@@ -6569,15 +6596,23 @@ private:
+                                 if (nir_def *va = materialize_buffer_va(p)) {
+                                     return nir_ieq_imm(&b_, va, 0);
+                                 }
+-                                return nullptr;
++                                // Descriptor-bound non-VA buffer pointers (e.g. constant/device arg buffers)
++                                // cannot materialize a 64-bit VA; treat as non-null unless marked null/dead.
++                                return nir_imm_bool(&b_, p.is_null_or_dead_const);
+                             }
+                             case PtrKind::LocalAlloca:
+                             case PtrKind::ConstGlobalData:
+                             case PtrKind::FuncConstGlobal:
+                             case PtrKind::FunctionRef:
+                             case PtrKind::InlineSampler:
++                            case PtrKind::Sampler:
+                             case PtrKind::ThreadgroupBuffer:
++                            case PtrKind::VisibleFuncTable:
++                            case PtrKind::VisibleFuncPtr:
++                            case PtrKind::BufferArray:
+                                 return nir_imm_false(&b_);
++                            case PtrKind::PredicatedOff:
++                                return nir_imm_true(&b_);
+                             case PtrKind::Selected: {
+                                 if (!p.sel_cond || !p.sel_true || !p.sel_false) return nullptr;
+                                 nir_def *tn = self(self, *p.sel_true);
+@@ -6645,7 +6680,30 @@ private:
+                                        (a.kind == PtrKind::ConstGlobalData && b.kind == PtrKind::ConstGlobalData &&
+                                         a.metal_index != b.metal_index) ||
+                                        (a.kind == PtrKind::LocalAlloca && b.kind != PtrKind::LocalAlloca) ||
+-                                       (b.kind == PtrKind::LocalAlloca && a.kind != PtrKind::LocalAlloca)) {
++                                       (b.kind == PtrKind::LocalAlloca && a.kind != PtrKind::LocalAlloca) ||
++                                       (a.kind != b.kind &&
++                                        a.kind != PtrKind::GlobalAddr && b.kind != PtrKind::GlobalAddr &&
++                                        !((a.kind == PtrKind::DeviceBuffer && b.kind == PtrKind::ConstantBuffer) ||
++                                          (a.kind == PtrKind::ConstantBuffer && b.kind == PtrKind::DeviceBuffer)))) {
++                                // Distinct non-aliasing Metal address spaces / storage kinds.
++                                base_eq = nir_imm_false(&b_);
++                            } else if (a.kind == b.kind && a.metal_index != b.metal_index &&
++                                       (a.kind == PtrKind::Texture || a.kind == PtrKind::Sampler ||
++                                        a.kind == PtrKind::InlineSampler || a.kind == PtrKind::ThreadgroupBuffer)) {
++                                base_eq = nir_imm_false(&b_);
++                            } else if ((a.kind == PtrKind::DeviceBuffer || a.kind == PtrKind::ConstantBuffer) &&
++                                       (b.kind == PtrKind::DeviceBuffer || b.kind == PtrKind::ConstantBuffer) &&
++                                       !can_materialize_buffer_va(a) && !can_materialize_buffer_va(b)) {
++                                // Only fall back to false when NEITHER side can materialize a VA (different slots
++                                // may still alias the same MTLBuffer when VA is unavailable); log once for audit.
++                                static bool sLoggedNonVaBufCmp = false;
++                                if (!sLoggedNonVaBufCmp) {
++                                    sLoggedNonVaBufCmp = true;
++                                    std::fprintf(stderr,
++                                                 "[air-to-nir] cmp_ptrs_eq: non-VA buffer fallback false (a=%u:%u b=%u:%u)\n",
++                                                 static_cast<unsigned>(a.kind), a.metal_index,
++                                                 static_cast<unsigned>(b.kind), b.metal_index);
++                                }
+                                 base_eq = nir_imm_false(&b_);
+                             }
+                             if (!base_eq) return nullptr;
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 827dd93..b8ccef9 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -51,7 +51,7 @@ bool a740_preamble_consts_enabled() {
+     return sEnabled;
+ }
+ 
+-constexpr const char *kRevisionPrefix = "air-to-nir-v36-a725noep-ssbo-texpres-up67";
++constexpr const char *kRevisionPrefix = "air-to-nir-v36-a725noep-ssbo-texpres-up67-fx415";
+ constexpr const char *kRevisionMesaSuffix = "+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index eaabb70..c313184 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -4294,6 +4294,31 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                  static_cast<uint64_t>(fb_fetch_barrier_count) * gmem_active_tiles > fb_barrier_tile_limit)) {
+                                 fb_fetch_pre_vsc_demote = true;
+                             }
++                            // fuxi r383: the compositor's glass passes are full-screen load+store FB-fetch passes of few draws on the
++                            // LINEAR scanout surface; the 2-4 tile GMEM load/store alone costs ~0.7-0.9 ms each, 5-7 times a frame
++                            // (r382). Draw them in SYSMEM.
++                            // r385: only passes that resume a surface an earlier pass of this batch drew (the first, full-screen pass has large
++                            // overlaps and is faster in GMEM: 0.9-1.1 ms against 1.3-1.9).
++                            bool resumes_target = false;
++                            for (uint32_t j = 0u; j < ci && !resumes_target; ++j) {
++                                if (commands[j].opcode != NM_CMD_BEGIN_PASS ||
++                                    commands[j].payload_bytes < sizeof(NmRenderPassBeginPayload)) continue;
++                                NmRenderPassBeginPayload prev{};
++                                std::memcpy(&prev, batch_bytes + hdr.payload_offset + commands[j].payload_offset, sizeof(prev));
++                                resumes_target = prev.color_count >= 1u && prev.colors[0].va == rp.colors[0].va;
++                            }
++                            if (resumes_target &&
++                                limits.chip_id == NM_ADRENO740_CHIP_ID && gmem_active_tiles > 1u && pass_draw_count <= 96u &&
++                                rp.color_count == 1u && !rp.has_depth_stencil &&
++                                (rp.sample_count ? rp.sample_count : 1u) == 1u &&
++                                rp.colors[0].va != 0ULL &&
++                                // 12-16: also the compressed shadow of the scanout surface (full-screen only), same passes
++                                (rp.colors[0].layout == NM_LAYOUT_LINEAR ||
++                                 (rp.colors[0].layout == NM_LAYOUT_UBWC_4 && rp.colors[0].width == 1125u && rp.colors[0].height == 2496u)) &&
++                                rp.colors[0].load_action == NM_LOAD_ACTION_LOAD &&
++                                rp.colors[0].store_action == NM_STORE_ACTION_STORE) {
++                                fb_fetch_pre_vsc_demote = true;
++                            }
+                         }
+                         // SB6_FS_TEX reload points: when the body binds framebuffer-fetch pipelines,
+                         // split it right after each such bind and emit the load from IB1 between the
+@@ -5122,6 +5147,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 pe.mrt = static_cast<uint16_t>(rp.color_count);
+                                 pe.tiles = static_cast<uint16_t>(std::min<uint32_t>(gmem_active_tiles, 65535u));
+                                 pe.flags = pack_rp_prof_flags(rp, run_hw_vsc, gmem_lrz_was_active);
++                                if (is_fb_fetch_pass) pe.flags |= (1u << 10);   // fuxi r383: F in the pass profile
+                                 pe.c0_fmt = rp.color_count > 0u ? rp.colors[0].pixel_format : 0u;
+                                 pe.ds_fmt = rp.has_depth_stencil ? rp.depth_stencil.pixel_format : 0u;
+                                 pe.ts_start_slot = prof_gmem_start;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 3f82df5..5d5ecf7 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1726,11 +1726,92 @@ typedef NS_ENUM(uint8_t, NMV2IoSurfaceRootState) {
+ // BO_UNMAP churn while keeping `import rw` unpinned at refCount==0 so kernel `publishMapped()`
+ // never grows, and holding CFRetain(iosurface) strictly until confirmed kernel BO_FREE to prevent
+ // IOSurfaceID/VA recycling and int-233/234 vm_deallocate hangs without touching IOSurfaceIsInUse).
++// One format, as the per-pass timing report used: it is what reaches the cable through fuxi-logdump.
++static void fuxi_ub_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++static void fuxi_ub_log(const char *fmt, ...) {
++    char msg[256]; va_list ap; va_start(ap, fmt); vsnprintf(msg, sizeof msg, fmt, ap); va_end(ap);
++    os_log_error(OS_LOG_DEFAULT, "Fuxi-nm %{public}.*s", (int)strlen(msg), msg);
++}
++// nmcpu=1 (render server, log runs): where the frame's CPU time goes. Encode = first render encoder -> commit, commit = the driver's
++// commit call; wall against thread CPU time separates work from waiting. One line every 5 s.
++static BOOL fuxi_cpu_stat_on(void) {
++    static BOOL on; static dispatch_once_t once;
++    dispatch_once(&once, ^{const char *e = getenv("FUXI_NM_CPU"); on = e && e[0] == '1';});
++    return on;
++}
++static void fuxi_cpu_stat_add(uint64_t w0, uint64_t w1, uint64_t w2, uint64_t c0, uint64_t c1, uint64_t c2) {
++    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
++    static uint64_t n, ew, ec, cw, cc, emax, emaxc, cmax, e4, e4w, e4c, c1ms, start, lastEnd, gapN, gapSum;
++    const uint64_t e = w1 - w0, ecpu = c1 >= c0 ? c1 - c0 : 0, c = w2 - w1, ccpu = c2 - c1;
++    char line[240]; BOOL out = NO;
++    os_unfair_lock_lock(&lock);
++    if (!start) start = w2;
++    ++n; ew += e; ec += ecpu; cw += c; cc += ccpu;
++    if (e > emax) {emax = e; emaxc = ecpu;}
++    if (c > cmax) cmax = c;
++    if (e >= 4000000) {++e4; e4w += e; e4c += ecpu;}
++    if (c >= 1000000) ++c1ms;
++    if (lastEnd && w0 > lastEnd && w0 - lastEnd < 50000000) {++gapN; gapSum += w0 - lastEnd;}
++    lastEnd = w2;
++    if (w2 - start >= 5000000000ull) {
++        snprintf(line, sizeof line, "cpu n=%llu enc %llu/%llu us max %llu/%llu >=4ms %llu (%llu/%llu) commit %llu/%llu us max %llu >=1ms %llu gap %llu us",
++                 n, ew / n / 1000, ec / n / 1000, emax / 1000, emaxc / 1000, e4, e4 ? e4w / e4 / 1000 : 0, e4 ? e4c / e4 / 1000 : 0,
++                 cw / n / 1000, cc / n / 1000, cmax / 1000, c1ms, gapN ? gapSum / gapN / 1000 : 0);
++        out = YES; n = ew = ec = cw = cc = emax = emaxc = cmax = e4 = e4w = e4c = c1ms = gapN = gapSum = 0; start = w2;
++    }
++    os_unfair_lock_unlock(&lock);
++    if (out) fuxi_ub_log("%s", line);
++}
++static inline BOOL nm_v2_scanout_ubwc_shadow_enabled(void) {
++    static BOOL sEnabled = NO;
++    static dispatch_once_t sOnce;
++    dispatch_once(&sOnce, ^{
++        const char *e = getenv("NM_SCANOUT_UBWC_SHADOW");
++        if (e && e[0] != '\0' && e[0] != '0') {
++            const char *prog = getprogname();
++            sEnabled = (prog != nullptr && strcmp(prog, "backboardd") == 0);
++        }
++    });
++    return sEnabled;
++}
++static os_unfair_lock g_nm_ubwc_shadow_lock = OS_UNFAIR_LOCK_INIT;
++static std::atomic<uint32_t> g_nm_ubwc_shadow_active{0u};
++static std::atomic<uint64_t> g_nm_ubwc_shadow_hits{0ULL};
++static std::atomic<uint64_t> g_nm_ubwc_shadow_seeds{0ULL};
++static std::atomic<uint64_t> g_nm_ubwc_shadow_copybacks{0ULL};
++static std::atomic<uint64_t> g_nm_ubwc_shadow_fallbacks{0ULL};
++static std::atomic<uint64_t> g_nm_ubwc_shadow_last_log_ns{0ULL};
++static constexpr uint32_t kNMV2ScanoutUbwcShadowMaxActive = 6u;
++
++static inline void nm_v2_ubwc_shadow_maybe_log(void) {
++    if (!nm_v2_scanout_ubwc_shadow_enabled()) return;
++    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    uint64_t prevNs = g_nm_ubwc_shadow_last_log_ns.load(std::memory_order_relaxed);
++    if (prevNs != 0ULL && nowNs - prevNs < 5000000000ULL) return;
++    if (!g_nm_ubwc_shadow_last_log_ns.compare_exchange_strong(prevNs, nowNs, std::memory_order_relaxed)) return;
++    const uint32_t act = g_nm_ubwc_shadow_active.load(std::memory_order_relaxed);
++    const uint64_t h = g_nm_ubwc_shadow_hits.load(std::memory_order_relaxed);
++    const uint64_t sd = g_nm_ubwc_shadow_seeds.load(std::memory_order_relaxed);
++    const uint64_t cb = g_nm_ubwc_shadow_copybacks.load(std::memory_order_relaxed);
++    const uint64_t fb = g_nm_ubwc_shadow_fallbacks.load(std::memory_order_relaxed);
++    fuxi_ub_log("ubwc-shadow active=%u hits=%llu seed=%llu copyback=%llu fallback=%llu",
++          act, (unsigned long long)h, (unsigned long long)sd, (unsigned long long)cb, (unsigned long long)fb);
++    fprintf(stderr, "[NM-UBWC-SHADOW] active=%u hits=%llu seed=%llu copyback=%llu fallback=%llu\n",
++            act, (unsigned long long)h, (unsigned long long)sd, (unsigned long long)cb, (unsigned long long)fb);
++}
++
+ @interface NMV2IoSurfaceRoot : NSObject {
+ @public
+     __weak id<MTLDevice> _device;
+     NMV2BackendBox *_backendBox;
+     NmV2ResourceInfo _res;
++    NmV2ResourceInfo _ubwcShadowRes;       // Optional private UBWC 4.0 shadow (backboardd fullscreen BGRA8 RT)
++    NmV2ResourceInfo _ubwcLinearViewRes;   // Linear IOSurface view matching _ubwcShadowRes for A2D seed/copyback
++    uint32_t _ubwcShadowPitch;
++    uint64_t _ubwcShadowBytes;
++    uint16_t _ubwcShadowFmt;
++    uint32_t _ubwcLastSeed;
++    BOOL _ubwcShadowValid;
+     IOSurfaceRef _iosurface;
+     uint64_t _pageAlignedBase;
+     uint64_t _totalPinBytes;
+@@ -1756,6 +1837,22 @@ @interface NMV2IoSurfaceRoot : NSObject {
+ 
+ @implementation NMV2IoSurfaceRoot
+ - (void)dealloc {
++    NmV2Device *ubwcDev = _backendBox ? _backendBox->_dev : nullptr;
++    if (_ubwcLinearViewRes.token_id != 0) {
++        if (ubwcDev) {
++            nm_v2_resource_destroy(ubwcDev, _ubwcLinearViewRes.token_id, _ubwcLinearViewRes.token_generation,
++                                   _ubwcLinearViewRes.token_kind, _ubwcLinearViewRes.token_flags);
++        }
++        _ubwcLinearViewRes.token_id = 0;
++    }
++    if (_ubwcShadowRes.token_id != 0) {
++        if (ubwcDev) {
++            nm_v2_resource_destroy(ubwcDev, _ubwcShadowRes.token_id, _ubwcShadowRes.token_generation,
++                                   _ubwcShadowRes.token_kind, _ubwcShadowRes.token_flags);
++        }
++        _ubwcShadowRes.token_id = 0;
++        g_nm_ubwc_shadow_active.fetch_sub(1u, std::memory_order_relaxed);
++    }
+     uint32_t destroyStatus = NM_V2_DESTROY_FREED;
+     if (_res.token_id != 0) {
+         NmV2Device *dev = _backendBox ? _backendBox->_dev : nullptr;
+@@ -9374,6 +9471,7 @@ @interface NMV2Texture : NMV2Object <MTLTexture> {
+     BOOL _isImmutableGpuRo; // #912 P0-1: inherited from immutable-RO parent buffer (blocks BOTH GPU & CPU writes)
+     BOOL _aliasable;
+     BOOL _iosurfaceUseCounted;
++    BOOL _borrowsRootUbwcShadow; // YES when _res aliases _iosurfaceRoot->_ubwcShadowRes (owned by root)
+     BOOL _isBufferShadow;
+     NSUInteger _bufShadowOrigBpr;
+     NSUInteger _bufShadowLastRowBytes;
+@@ -10940,9 +11038,13 @@ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+     CFTimeInterval _kernelEndTime;
+     CFTimeInterval _gpuStartTime;
+     CFTimeInterval _gpuEndTime;
++    NSMutableArray<NMV2IoSurfaceRoot *> *_dirtyUbwcShadowRoots;
++    uint64_t _fxWall0, _fxCpu0;   // nmcpu=1: first render encoder of this command buffer
+     BOOL _fpTracked;
+ }
+ @property(copy, nullable) NSString *label;
++- (void)_flushDirtyUbwcShadowsInCurrentBatch;
++- (void)_prepareUbwcShadowOf:(NMV2Texture *)tex write:(BOOL)write;
+ - (NSMutableDictionary *)userDictionary;
+ - (void)configWithCommandBufferDescriptor:(MTLCommandBufferDescriptor *)descriptor;
+ - (BOOL)_sealCurrentBatchSegment;
+@@ -15088,7 +15190,7 @@ - (void)dealloc {
+                 }
+             }
+             _smallSlab = nil;
+-        } else if (_res.token_id != 0) {
++        } else if (_res.token_id != 0 && !_borrowsRootUbwcShadow) {
+             BOOL recycled = NO;
+             if (_ownedPoolAllocBytes > 0ULL && _ownedPoolEpoch != 0ULL &&
+                 !_heap && !_iosurface && !_parentBuffer && !_parentTexture &&
+@@ -20471,6 +20573,7 @@ - (pid_t)responsibleProcess { return _responsiblePid; }
+ - (void)setResponsibleProcess:(pid_t)pid { _responsiblePid = pid; }
+ - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
+     if (!cb) return;
++    [cb _flushDirtyUbwcShadowsInCurrentBatch];
+     [cb _runCommitTimeUboCopies];
+     NSArray<NMV2ResidencySet *> *queueSets = nil;
+     NMV2_LOCK(self) {
+@@ -21116,12 +21219,18 @@ - (void)_enqueuePresentDrawable:(id<MTLDrawable>)drawable mode:(uint32_t)mode pa
+         }
+         // Phase 3 Layer 4: emit A740 CCU clean + CACHE_FLUSH7 + WAIT_MEM_WRITES + WFI
+         // and reject direct UBWC compressed scanout (Contract 7) before display handoff.
++        NmV2ResourceInfo presentRes = nmTex->_res;
++        if (nmTex->_borrowsRootUbwcShadow && nmTex->_iosurfaceRoot &&
++            nmTex->_iosurfaceRoot->_ubwcLinearViewRes.token_id != 0) {
++            [self _flushDirtyUbwcShadowsInCurrentBatch];
++            presentRes = nmTex->_iosurfaceRoot->_ubwcLinearViewRes;
++        }
+         const int32_t rc = nm_v2_batch_present_drawable(
+             _batch,
+-            nmTex->_res.token_id,
+-            nmTex->_res.token_generation,
+-            nmTex->_res.token_kind,
+-            nmTex->_res.token_flags);
++            presentRes.token_id,
++            presentRes.token_generation,
++            presentRes.token_kind,
++            presentRes.token_flags);
+         if (rc != NM_V2_OK) {
+             NMV2_LOCK(self) {
+                 if (!_error) {
+@@ -21157,8 +21266,72 @@ - (void)presentDrawable:(id<MTLDrawable>)drawable options:(NSDictionary *)option
+     (void)options;
+     [self presentDrawable:drawable];
+ }
++// Blit encoder users of a shadowed scanout surface: bring a stale shadow up to date first, and note a write for the copyback.
++- (void)_prepareUbwcShadowOf:(NMV2Texture *)tex write:(BOOL)write {
++    NMV2Texture *owner = tex ? (tex->_parentTexture ?: tex) : nil;
++    if (!_batch || !owner || !owner->_borrowsRootUbwcShadow || !owner->_iosurfaceRoot) return;
++    NMV2IoSurfaceRoot *root = owner->_iosurfaceRoot;
++    if (root->_ubwcShadowRes.token_id == 0 || root->_ubwcLinearViewRes.token_id == 0) return;
++    const BOOL dirty = _dirtyUbwcShadowRoots && [_dirtyUbwcShadowRoots indexOfObjectIdenticalTo:root] != NSNotFound;
++    const uint32_t seed = root->_iosurface ? IOSurfaceGetSeed(root->_iosurface) : 0u;
++    os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++    const BOOL stale = !dirty && (!root->_ubwcShadowValid || root->_ubwcLastSeed != seed);
++    os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++    if (stale) {
++        const int32_t rc = nm_v2_batch_blit_copy_texture(
++            _batch,
++            root->_ubwcLinearViewRes.token_id, root->_ubwcLinearViewRes.token_generation,
++            root->_ubwcLinearViewRes.token_kind, root->_ubwcLinearViewRes.token_flags,
++            root->_ubwcShadowRes.token_id, root->_ubwcShadowRes.token_generation,
++            root->_ubwcShadowRes.token_kind, root->_ubwcShadowRes.token_flags,
++            root->_width, root->_height);
++        if (rc != NM_V2_OK) {fuxi_ub_log("ubwc shadow blit seed failed rc=%d", rc); return;}
++        os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++        root->_ubwcShadowValid = YES;
++        root->_ubwcLastSeed = seed;
++        os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++        g_nm_ubwc_shadow_seeds.fetch_add(1ULL, std::memory_order_relaxed);
++        _hasGpuCommands = YES;
++    }
++    if (!dirty) nm_v2_cb_retain_fast(self, root);
++    if (write && !dirty) {
++        if (!_dirtyUbwcShadowRoots) _dirtyUbwcShadowRoots = [[NSMutableArray alloc] init];
++        [_dirtyUbwcShadowRoots addObject:root];
++    }
++}
++- (void)_flushDirtyUbwcShadowsInCurrentBatch {
++    if (!_batch || !_dirtyUbwcShadowRoots || _dirtyUbwcShadowRoots.count == 0) return;
++    NSArray<NMV2IoSurfaceRoot *> *roots = [_dirtyUbwcShadowRoots copy];
++    [_dirtyUbwcShadowRoots removeAllObjects];
++    for (NMV2IoSurfaceRoot *root in roots) {
++        if (!root || root->_ubwcShadowRes.token_id == 0 || root->_ubwcLinearViewRes.token_id == 0) continue;
++        const int32_t crc = nm_v2_batch_blit_copy_texture(
++            _batch,
++            root->_ubwcShadowRes.token_id, root->_ubwcShadowRes.token_generation,
++            root->_ubwcShadowRes.token_kind, root->_ubwcShadowRes.token_flags,
++            root->_ubwcLinearViewRes.token_id, root->_ubwcLinearViewRes.token_generation,
++            root->_ubwcLinearViewRes.token_kind, root->_ubwcLinearViewRes.token_flags,
++            root->_width, root->_height);
++        if (crc != NM_V2_OK) {
++            fuxi_ub_log("ubwc shadow copyback blit failed rc=%d %ux%u", crc, root->_width, root->_height);
++            NMV2_LOCK(self) {
++                if (!_error) _error = nm_make_error(crc, @"UBWC scanout shadow copyback blit failed");
++            }
++            continue;
++        }
++        const uint32_t curSeed = root->_iosurface ? IOSurfaceGetSeed(root->_iosurface) : 0u;
++        os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++        root->_ubwcLastSeed = curSeed;
++        root->_ubwcShadowValid = YES;
++        os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++        g_nm_ubwc_shadow_copybacks.fetch_add(1ULL, std::memory_order_relaxed);
++        _hasGpuCommands = YES;
++    }
++    nm_v2_ubwc_shadow_maybe_log();
++}
+ - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
+     if (![event isKindOfClass:[NMV2Event class]] || !_batch) return;
++    [self _flushDirtyUbwcShadowsInCurrentBatch];
+     BOOL hasPendingShadowWrite = NO;
+     NMV2_LOCK(self) {
+         if (_status >= MTLCommandBufferStatusCommitted) return;
+@@ -21215,6 +21388,7 @@ - (void)encodeSignalEventScheduled:(id<MTLEvent>)event value:(uint64_t)value {
+ - (BOOL)_sealCurrentBatchSegment {
+     NMV2DeviceState *st = nm_v2_state(_device);
+     if (!st || !st->_dev || !_batch) return NO;
++    [self _flushDirtyUbwcShadowsInCurrentBatch];
+     NmV2CommandBatch *fresh = nullptr;
+     if (nm_v2_batch_create(st->_dev, &fresh) != NM_V2_OK || !fresh) {
+         NMV2_LOCK(self) {
+@@ -23227,6 +23401,13 @@ - (void)_runCommitTimeUboCopies {
+     }
+ }
+ - (void)commit {
++    if (!fuxi_cpu_stat_on() || !_fxWall0) {[self _fxCommit]; return;}
++    const uint64_t w1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), c1 = (uint64_t)0;
++    const uint64_t w0 = _fxWall0, c0 = _fxCpu0;
++    [self _fxCommit];
++    fuxi_cpu_stat_add(w0, w1, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), c0, c1, (uint64_t)0);
++}
++- (void)_fxCommit {
+     if (_queue) {
+         static dispatch_once_t inlineCommitOnce;
+         static BOOL inlineCommitEnabled = YES;
+@@ -23259,6 +23440,7 @@ - (void)commit {
+         [_queue _commitBuffer:self preferInline:preferInline];
+         return;
+     }
++    [self _flushDirtyUbwcShadowsInCurrentBatch];
+     [self _runCommitTimeUboCopies];
+     [self _registerCommittedShadowWritesIfNeeded];
+     BOOL shouldRun = NO;
+@@ -23575,6 +23757,10 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+ }
+ 
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
++    if (!_fxWall0 && fuxi_cpu_stat_on()) {
++        _fxWall0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        _fxCpu0 = (uint64_t)0;
++    }
+     if (!desc || !_batch) {
+         NMV2_LOCK(self) {
+             _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"renderCommandEncoderWithDescriptor: invalid descriptor or batch");
+@@ -24579,6 +24765,62 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+         }
+     }
+ 
++    // Scanout UBWC shadow (Path A): seed LINEAR->UBWC if first use or IOSurface seed changed,
++    // and track dirty shadow roots for single end-of-CB A2D UBWC->LINEAR copyback before fence/event.
++    if (nm_v2_scanout_ubwc_shadow_enabled()) {
++        for (int i = 0; i < 8; ++i) {
++            NMV2Texture *ct = colorTextures[i];
++            if (!ct) continue;
++            NMV2Texture *owner = ct->_parentTexture ?: ct;
++            if (!owner->_borrowsRootUbwcShadow || !owner->_iosurfaceRoot) continue;
++            NMV2IoSurfaceRoot *sroot = owner->_iosurfaceRoot;
++            if (sroot->_ubwcShadowRes.token_id == 0 || sroot->_ubwcLinearViewRes.token_id == 0) continue;
++            const uint32_t curSeed = sroot->_iosurface ? IOSurfaceGetSeed(sroot->_iosurface) : 0u;
++            const BOOL alreadyDirtyInCb = (_dirtyUbwcShadowRoots && [_dirtyUbwcShadowRoots indexOfObjectIdenticalTo:sroot] != NSNotFound);
++            BOOL needSeed = NO;
++            os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++            if (!alreadyDirtyInCb && (!sroot->_ubwcShadowValid || sroot->_ubwcLastSeed != curSeed)) {
++                if (rp.colors[i].load_action == NM_LOAD_ACTION_CLEAR &&
++                    rp.render_width == sroot->_width && rp.render_height == sroot->_height) {
++                    sroot->_ubwcShadowValid = YES;
++                    sroot->_ubwcLastSeed = curSeed;
++                } else {
++                    needSeed = YES;
++                }
++            }
++            os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++            if (needSeed) {
++                const int32_t src = nm_v2_batch_blit_copy_texture(
++                    _batch,
++                    sroot->_ubwcLinearViewRes.token_id, sroot->_ubwcLinearViewRes.token_generation,
++                    sroot->_ubwcLinearViewRes.token_kind, sroot->_ubwcLinearViewRes.token_flags,
++                    sroot->_ubwcShadowRes.token_id, sroot->_ubwcShadowRes.token_generation,
++                    sroot->_ubwcShadowRes.token_kind, sroot->_ubwcShadowRes.token_flags,
++                    sroot->_width, sroot->_height);
++                if (src != NM_V2_OK) {
++                    fuxi_ub_log("ubwc shadow seed blit failed rc=%d %ux%u", src, sroot->_width, sroot->_height);
++                    NMV2_LOCK(self) {
++                        if (!_error) _error = nm_make_error(src, @"UBWC scanout shadow seed blit failed");
++                    }
++                    return nil;
++                }
++                os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++                sroot->_ubwcShadowValid = YES;
++                sroot->_ubwcLastSeed = curSeed;
++                os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++                g_nm_ubwc_shadow_seeds.fetch_add(1ULL, std::memory_order_relaxed);
++                _hasGpuCommands = YES;
++            }
++            const BOOL writesColor = (rp.colors[i].store_action != NM_STORE_ACTION_DONT_CARE) ||
++                                     (rp.colors[i].load_action == NM_LOAD_ACTION_CLEAR);
++            if (writesColor && !alreadyDirtyInCb) {
++                if (!_dirtyUbwcShadowRoots) _dirtyUbwcShadowRoots = [[NSMutableArray alloc] init];
++                [_dirtyUbwcShadowRoots addObject:sroot];
++                nm_v2_cb_retain_fast(self, sroot);
++            }
++        }
++    }
++
+     const int32_t rc = (hasVisDesc || hasSepStencil)
+         ? nm_v2_batch_begin_render_pass_mrt_full(
+               _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask,
+@@ -25300,6 +25542,8 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+     }
+     NMV2Texture *s = (NMV2Texture *)sourceTexture;
+     NMV2Texture *d = (NMV2Texture *)destinationTexture;
++    [_cmdBuf _prepareUbwcShadowOf:s write:NO];
++    [_cmdBuf _prepareUbwcShadowOf:d write:YES];
+     if (d->_isImmutableGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+@@ -25935,6 +26179,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+     }
+     NMV2Buffer *s = (NMV2Buffer *)sourceBuffer;
+     NMV2Texture *d = (NMV2Texture *)destinationTexture;
++    [_cmdBuf _prepareUbwcShadowOf:d write:YES];
+     if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
+     if (d->_isImmutableGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+@@ -26480,6 +26725,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+     }
+     NMV2Texture *s = (NMV2Texture *)sourceTexture;
+     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
++    [_cmdBuf _prepareUbwcShadowOf:s write:NO];
+     if (d->_isGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: cannot write GPU read-only destination buffer");
+@@ -34000,11 +34246,104 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+                 }
+             }
+ 
++            // Optional Path A: persistent UBWC 4.0 shadow keyed by NMV2IoSurfaceRoot (IOSurface identity).
++            // Strictly gated to backboardd + fullscreen + BGRA8 + single-plane + RW RenderTarget
++            // (excludes RO app-layer IOSurfaces composited from other processes).
++            BOOL useUbwcShadow = NO;
++            if (desc.width >= 1080 && desc.height >= 2000) {
++                static std::atomic<uint32_t> sSeen{0};
++                const char *prog = getprogname();
++                if (prog && !strcmp(prog, "backboardd") && sSeen.fetch_add(1u) < 24u)
++                    fuxi_ub_log("ubwc surface %lux%lu on=%d ro=%d mask=%u usage=0x%lx planes=%zu type=%lu mips=%lu samples=%lu fmt=%u bpr=%zu",
++                                (unsigned long)desc.width, (unsigned long)desc.height, nm_v2_scanout_ubwc_shadow_enabled(), wantRo,
++                                root->_gpuAccessMask, (unsigned long)desc.usage, (size_t)planeCount, (unsigned long)desc.textureType,
++                                (unsigned long)desc.mipmapLevelCount, (unsigned long)desc.sampleCount, fmt, (size_t)bpr);
++            }
++            if (nm_v2_scanout_ubwc_shadow_enabled() &&
++                !wantRo &&
++                ((root->_gpuAccessMask & 2u) != 0u) &&
++                ((desc.usage & MTLTextureUsageRenderTarget) != 0u) &&
++                planeCount <= 1 && !bindBiPlanarYCbCr && plane == 0 &&
++                desc.textureType == MTLTextureType2D &&
++                desc.mipmapLevelCount <= 1 && desc.sampleCount <= 1 &&
++                desc.width >= 1080 && desc.height >= 2000 &&
++                (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB)) {
++                os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++                const BOOL alreadyHas = (root->_ubwcShadowRes.token_id != 0 &&
++                                         root->_ubwcLinearViewRes.token_id != 0 &&
++                                         root->_ubwcShadowFmt == fmt);
++                os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++                if (alreadyHas) {
++                    useUbwcShadow = YES;
++                } else if (g_nm_ubwc_shadow_active.load(std::memory_order_relaxed) < kNMV2ScanoutUbwcShadowMaxActive) {
++                    NmA740Ubwc4Layout ubwc{};
++                    if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++                                                     1u, 1u, 1u, &ubwc) == NM_EMIT_OK) {
++                        NmV2ResourceInfo ubwcInfo{};
++                        if (nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, ubwc.total_bo_bytes, 4096,
++                                                             fmt, NM_LAYOUT_UBWC_4,
++                                                             (uint32_t)desc.width, (uint32_t)desc.height,
++                                                             ubwc.pixel_pitch, 0, &ubwcInfo) == NM_V2_OK &&
++                            ubwcInfo.token_id != 0) {
++                            os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++                            if (root->_ubwcShadowRes.token_id == 0) {
++                                root->_ubwcShadowRes = ubwcInfo;
++                                root->_ubwcLinearViewRes = activeInfo; // Root takes ownership of the linear view
++                                root->_ubwcShadowPitch = ubwc.pixel_pitch;
++                                root->_ubwcShadowBytes = ubwc.total_bo_bytes;
++                                root->_ubwcShadowFmt = fmt;
++                                root->_ubwcLastSeed = IOSurfaceGetSeed(iosurface);
++                                root->_ubwcShadowValid = NO;
++                                g_nm_ubwc_shadow_active.fetch_add(1u, std::memory_order_relaxed);
++                                activeInfo = NmV2ResourceInfo{}; // Transferred to root->_ubwcLinearViewRes
++                                useUbwcShadow = YES;
++                            } else {
++                                useUbwcShadow = (root->_ubwcShadowFmt == fmt && root->_ubwcLinearViewRes.token_id != 0);
++                                if (!useUbwcShadow) fuxi_ub_log("ubwc shadow bypassed: fmt %u on a surface shadowed as %u", fmt, root->_ubwcShadowFmt);
++                            }
++                            os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++                            if (activeInfo.token_id != 0) {
++                                // Lost race: destroy duplicate UBWC BO; keep or destroy activeInfo below.
++                                nm_v2_resource_destroy(st->_dev, ubwcInfo.token_id, ubwcInfo.token_generation,
++                                                       ubwcInfo.token_kind, ubwcInfo.token_flags);
++                            }
++                        } else {
++                            g_nm_ubwc_shadow_fallbacks.fetch_add(1ULL, std::memory_order_relaxed);
++                        }
++                    } else {
++                        g_nm_ubwc_shadow_fallbacks.fetch_add(1ULL, std::memory_order_relaxed);
++                    }
++                } else {
++                    g_nm_ubwc_shadow_fallbacks.fetch_add(1ULL, std::memory_order_relaxed);
++                }
++                if (useUbwcShadow) {
++                    if (activeInfo.token_id != 0) {
++                        nm_v2_resource_destroy(st->_dev, activeInfo.token_id, activeInfo.token_generation,
++                                               activeInfo.token_kind, activeInfo.token_flags);
++                        activeInfo = NmV2ResourceInfo{};
++                    }
++                    g_nm_ubwc_shadow_hits.fetch_add(1ULL, std::memory_order_relaxed);
++                }
++                nm_v2_ubwc_shadow_maybe_log();
++            }
++
+             st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
+             NMV2Texture *tex = [[NMV2Texture alloc] init];
+             tex->_device = (id<MTLDevice>)self;
+             tex->_backendBox = st->_backendBox;
+-            tex->_res = activeInfo;
++            if (useUbwcShadow) {
++                tex->_res = root->_ubwcShadowRes;
++                tex->_layout = NM_LAYOUT_UBWC_4;
++                tex->_borrowsRootUbwcShadow = YES;
++                tex->_bytesPerRow = root->_ubwcShadowPitch;
++                tex->_bytesPerImage = (NSUInteger)root->_ubwcShadowBytes;
++                tex->_bufferOffset = 0;
++            } else {
++                tex->_res = activeInfo;
++                tex->_bytesPerRow = bpr;
++                tex->_bytesPerImage = (NSUInteger)planeBytes;
++                tex->_bufferOffset = (NSUInteger)planeOffsetFromPage;
++            }
+             tex->_iosurfaceRoot = root;
+             tex->_physRange = p0PhysRange;
+             tex->_plane1PhysRange = p1PhysRange;
+@@ -34014,10 +34353,7 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+             CFRetain(iosurface);
+             tex->_iosurface = iosurface;
+             tex->_iosurfacePlane = plane;
+-            tex->_bytesPerRow = bpr;
+             tex->_plane1BytesPerRow = plane1Bpr;
+-            tex->_bytesPerImage = (NSUInteger)planeBytes;
+-            tex->_bufferOffset = (NSUInteger)planeOffsetFromPage;
+             tex->_nmPixelFormat = fmt;
+             tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
+             nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+@@ -38854,6 +39190,7 @@ static Class nm_v2_metal_device_class(void) {
+     return deviceCls;
+ }
+ 
++extern "C" void fuxi_nm_render_server_setup(void);
+ @implementation NativeAdrenoMetalDevice
+ 
+ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+@@ -38872,6 +39209,7 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+     if (!port || !nm_check_publish_marker()) {
+         return nil;
+     }
++    fuxi_nm_render_server_setup();   // fuxi: 8-bit framebuffer (RGhA goes through the slow, grey CPU copy)
+     NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
+     if (!state) {
+         return nil;

@@ -1,0 +1,20 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 3f82df5..eb5a85f 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -38854,6 +38854,7 @@ static Class nm_v2_metal_device_class(void) {
+     return deviceCls;
+ }
+ 
++extern "C" void fuxi_nm_render_server_setup(void);
+ @implementation NativeAdrenoMetalDevice
+ 
+ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+@@ -38872,6 +38873,7 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+     if (!port || !nm_check_publish_marker()) {
+         return nil;
+     }
++    fuxi_nm_render_server_setup();   // fuxi: 8-bit framebuffer (RGhA goes through the slow, grey CPU copy)
+     NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
+     if (!state) {
+         return nil;

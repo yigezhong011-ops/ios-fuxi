@@ -1,0 +1,318 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+index d41c42f..b6124d1 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -237,6 +237,8 @@ enum class AirArgKind : uint8_t {
+     RenderTargetInput,
+     ArgumentBuffer,
+     VisibleFunctionTable,
++    AmplificationId,
++    AmplificationCount,
+ };
+ 
+ enum class AirInterpMode : uint8_t {
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+index 49eb743..7701a8a 100644
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -176,6 +176,10 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+             arg.kind = AirArgKind::BaseVertex;
+         } else if (key == "air.base_instance") {
+             arg.kind = AirArgKind::BaseInstance;
++        } else if (key == "air.amplification_id") {
++            arg.kind = AirArgKind::AmplificationId;
++        } else if (key == "air.amplification_count") {
++            arg.kind = AirArgKind::AmplificationCount;
+         } else if (key == "air.position") {
+             arg.kind = AirArgKind::Position;
+         } else if (key == "air.vertex_input") {
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index a9dc6e6..4352b51 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1724,6 +1724,13 @@ private:
+             case AirArgKind::BaseInstance:
+                 av.ssa = cast_sysval_to_type(nir_load_base_instance(&b_), tid);
+                 break;
++            // One view per draw: the driver reports no vertex amplification beyond a count of 1.
++            case AirArgKind::AmplificationId:
++                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 0), tid);
++                break;
++            case AirArgKind::AmplificationCount:
++                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 1), tid);
++                break;
+             case AirArgKind::Position:
+                 av.ssa = cast_sysval_to_type(nir_load_frag_coord(&b_), tid);
+                 break;
+@@ -2264,6 +2271,20 @@ private:
+             if (c.opcode == 10u && c.type_id < cur_mod_->types.size() &&
+                 cur_mod_->types[c.type_id].kind == TypeKind::Pointer) {
+                 AirVal zv = make_zero_val(c.type_id);
++                // fuxi: the Metal 3.2+ compilers (metalfe-32023) write a constexpr sampler as a constant pointer: bit 63 is the mark, the
++                // low bits are the old @__air_sampler_state word, and a field at its default (no compare, lod 0..max) is left zero.
++                // Taken for a null pointer, every sample went through the unbound sampler slot 0 (Douyin's video was one flat colour).
++                if (cur_mod_->types[c.type_id].addr_space == 2u) {
++                    const AirConstant *ic = cur_mod_->lookup_constant(&fn, c.elems[0]);
++                    const uint64_t raw = ic && ic->kind == ValueKind::ConstInt ? ic->int_val : 0ull;
++                    if (raw >> 63) {
++                        uint64_t w = raw & ~(1ull << 63);
++                        if (((w >> 16) & 0xFull) == 0ull) w |= 8ull << 16;
++                        if (((w >> 40) & 0xFFFFull) == 0ull) w |= 0x7bffull << 40;
++                        PointerRef pr = inline_sampler_ptr(w, 0ull, "__air_sampler_state", zv.ptr.pointee_tid);
++                        if (pr.kind == PtrKind::InlineSampler) {zv.ptr = pr; zv.is_ptr = true; return zv;}
++                    }
++                }
+                 zv.ptr.is_null_or_dead_const = true;
+                 return zv;
+             }
+@@ -2292,6 +2313,60 @@ private:
+         return make_zero_val(c.type_id);
+     }
+ 
++    // One bindless slot [176..191] per distinct constexpr sampler state of the stage.
++    PointerRef inline_sampler_ptr(uint64_t raw0, uint64_t raw1, const std::string &name, uint32_t pointee) {
++        const std::pair<uint64_t, uint64_t> raw_key{raw0, raw1};
++        uint32_t slot = 0;
++        uint32_t stage_idx = 0;
++        if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
++            slot = rkit->second;
++            stage_idx = slot - 176u;
++        } else {
++            stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
++            if (stage_idx >= 16u) {
++                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
++                     "shader exceeds 16 distinct inline constexpr sampler slots (176..191)");
++                return PointerRef{};
++            }
++            slot = 176u + stage_idx;
++            inline_sampler_slot_by_raw_[raw_key] = slot;
++
++            NmAirInlineSamplerInfo si{};
++            si.desc_slot = slot;
++            si.desc_set = stage_desc_set();
++            si.address_s = static_cast<uint32_t>(raw0 & 0x7u);
++            si.address_t = static_cast<uint32_t>((raw0 >> 3) & 0x7u);
++            si.address_r = static_cast<uint32_t>((raw0 >> 6) & 0x7u);
++            si.mag_filter = static_cast<uint32_t>((raw0 >> 9) & 0x3u);
++            si.min_filter = static_cast<uint32_t>((raw0 >> 11) & 0x3u);
++            si.mip_filter = static_cast<uint32_t>((raw0 >> 13) & 0x3u);
++            si.unnormalized_coords = static_cast<uint32_t>((raw0 >> 15) & 0x1u);
++            si.compare_func = static_cast<uint32_t>((raw0 >> 16) & 0xFu);
++            si.max_anisotropy = static_cast<uint32_t>(((raw0 >> 20) & 0xFu) + 1u);
++            si.lod_min = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
++            si.lod_max = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
++            si.border_color = static_cast<uint32_t>((raw0 >> 56) & 0x3u);
++            si.raw_state[0] = raw0;
++            si.raw_state[1] = raw1;
++            std::snprintf(si.global_name, sizeof(si.global_name), "%s", name.c_str());
++            meta_.inline_samplers.push_back(si);
++
++            AirArgMeta fake_arg{};
++            fake_arg.location_index = stage_idx;
++            fake_arg.address_space = 2;
++            fake_arg.arg_name = name;
++            record_binding(NM_AIR_BIND_INLINE_SAMPLER, fake_arg, slot);
++        }
++
++        PointerRef pr;
++        pr.kind = PtrKind::InlineSampler;
++        pr.metal_index = stage_idx;
++        pr.desc_slot = slot;
++        pr.pointee_tid = pointee;
++        pr.byte_offset = nir_imm_int(&b_, 0);
++        return pr;
++    }
++
+     PointerRef materialize_global_ptr(uint32_t val_id, const AirGlobalVar &gv) {
+         auto fc_it = cur_mod_->global_to_fc_index.find(val_id);
+         if (fc_it != cur_mod_->global_to_fc_index.end()) {
+@@ -2326,56 +2401,8 @@ private:
+                     raw1 = static_cast<uint64_t>(words[2]) | (static_cast<uint64_t>(words[3]) << 32);
+                 }
+             }
+-            const std::pair<uint64_t, uint64_t> raw_key{raw0, raw1};
+-            uint32_t slot = 0;
+-            uint32_t stage_idx = 0;
+-            if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
+-                slot = rkit->second;
+-                stage_idx = slot - 176u;
+-            } else {
+-                stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
+-                if (stage_idx >= 16u) {
+-                    fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+-                         "shader exceeds 16 distinct inline constexpr sampler slots (176..191)");
+-                    return PointerRef{};
+-                }
+-                slot = 176u + stage_idx;
+-                inline_sampler_slot_by_raw_[raw_key] = slot;
+-
+-                NmAirInlineSamplerInfo si{};
+-                si.desc_slot = slot;
+-                si.desc_set = stage_desc_set();
+-                si.address_s = static_cast<uint32_t>(raw0 & 0x7u);
+-                si.address_t = static_cast<uint32_t>((raw0 >> 3) & 0x7u);
+-                si.address_r = static_cast<uint32_t>((raw0 >> 6) & 0x7u);
+-                si.mag_filter = static_cast<uint32_t>((raw0 >> 9) & 0x3u);
+-                si.min_filter = static_cast<uint32_t>((raw0 >> 11) & 0x3u);
+-                si.mip_filter = static_cast<uint32_t>((raw0 >> 13) & 0x3u);
+-                si.unnormalized_coords = static_cast<uint32_t>((raw0 >> 15) & 0x1u);
+-                si.compare_func = static_cast<uint32_t>((raw0 >> 16) & 0xFu);
+-                si.max_anisotropy = static_cast<uint32_t>(((raw0 >> 20) & 0xFu) + 1u);
+-                si.lod_min = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
+-                si.lod_max = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
+-                si.border_color = static_cast<uint32_t>((raw0 >> 56) & 0x3u);
+-                si.raw_state[0] = raw0;
+-                si.raw_state[1] = raw1;
+-                std::snprintf(si.global_name, sizeof(si.global_name), "%s", gv.name.c_str());
+-                meta_.inline_samplers.push_back(si);
+-
+-                AirArgMeta fake_arg{};
+-                fake_arg.location_index = stage_idx;
+-                fake_arg.address_space = 2;
+-                fake_arg.arg_name = gv.name;
+-                record_binding(NM_AIR_BIND_INLINE_SAMPLER, fake_arg, slot);
+-            }
+-
+-            PointerRef pr;
+-            pr.kind = PtrKind::InlineSampler;
+-            pr.metal_index = stage_idx;
+-            pr.desc_slot = slot;
+-            pr.pointee_tid = gv.value_type_id;
+-            pr.byte_offset = nir_imm_int(&b_, 0);
+-
++            PointerRef pr = inline_sampler_ptr(raw0, raw1, gv.name, gv.value_type_id);
++            if (pr.kind != PtrKind::InlineSampler) return PointerRef{};
+             const_global_ptrs_[gkey] = pr;
+             return pr;
+         }
+@@ -6569,15 +6596,23 @@ private:
+                                 if (nir_def *va = materialize_buffer_va(p)) {
+                                     return nir_ieq_imm(&b_, va, 0);
+                                 }
+-                                return nullptr;
++                                // Descriptor-bound non-VA buffer pointers (e.g. constant/device arg buffers)
++                                // cannot materialize a 64-bit VA; treat as non-null unless marked null/dead.
++                                return nir_imm_bool(&b_, p.is_null_or_dead_const);
+                             }
+                             case PtrKind::LocalAlloca:
+                             case PtrKind::ConstGlobalData:
+                             case PtrKind::FuncConstGlobal:
+                             case PtrKind::FunctionRef:
+                             case PtrKind::InlineSampler:
++                            case PtrKind::Sampler:
+                             case PtrKind::ThreadgroupBuffer:
++                            case PtrKind::VisibleFuncTable:
++                            case PtrKind::VisibleFuncPtr:
++                            case PtrKind::BufferArray:
+                                 return nir_imm_false(&b_);
++                            case PtrKind::PredicatedOff:
++                                return nir_imm_true(&b_);
+                             case PtrKind::Selected: {
+                                 if (!p.sel_cond || !p.sel_true || !p.sel_false) return nullptr;
+                                 nir_def *tn = self(self, *p.sel_true);
+@@ -6645,7 +6680,30 @@ private:
+                                        (a.kind == PtrKind::ConstGlobalData && b.kind == PtrKind::ConstGlobalData &&
+                                         a.metal_index != b.metal_index) ||
+                                        (a.kind == PtrKind::LocalAlloca && b.kind != PtrKind::LocalAlloca) ||
+-                                       (b.kind == PtrKind::LocalAlloca && a.kind != PtrKind::LocalAlloca)) {
++                                       (b.kind == PtrKind::LocalAlloca && a.kind != PtrKind::LocalAlloca) ||
++                                       (a.kind != b.kind &&
++                                        a.kind != PtrKind::GlobalAddr && b.kind != PtrKind::GlobalAddr &&
++                                        !((a.kind == PtrKind::DeviceBuffer && b.kind == PtrKind::ConstantBuffer) ||
++                                          (a.kind == PtrKind::ConstantBuffer && b.kind == PtrKind::DeviceBuffer)))) {
++                                // Distinct non-aliasing Metal address spaces / storage kinds.
++                                base_eq = nir_imm_false(&b_);
++                            } else if (a.kind == b.kind && a.metal_index != b.metal_index &&
++                                       (a.kind == PtrKind::Texture || a.kind == PtrKind::Sampler ||
++                                        a.kind == PtrKind::InlineSampler || a.kind == PtrKind::ThreadgroupBuffer)) {
++                                base_eq = nir_imm_false(&b_);
++                            } else if ((a.kind == PtrKind::DeviceBuffer || a.kind == PtrKind::ConstantBuffer) &&
++                                       (b.kind == PtrKind::DeviceBuffer || b.kind == PtrKind::ConstantBuffer) &&
++                                       !can_materialize_buffer_va(a) && !can_materialize_buffer_va(b)) {
++                                // Only fall back to false when NEITHER side can materialize a VA (different slots
++                                // may still alias the same MTLBuffer when VA is unavailable); log once for audit.
++                                static bool sLoggedNonVaBufCmp = false;
++                                if (!sLoggedNonVaBufCmp) {
++                                    sLoggedNonVaBufCmp = true;
++                                    std::fprintf(stderr,
++                                                 "[air-to-nir] cmp_ptrs_eq: non-VA buffer fallback false (a=%u:%u b=%u:%u)\n",
++                                                 static_cast<unsigned>(a.kind), a.metal_index,
++                                                 static_cast<unsigned>(b.kind), b.metal_index);
++                                }
+                                 base_eq = nir_imm_false(&b_);
+                             }
+                             if (!base_eq) return nullptr;
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 827dd93..b8ccef9 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -51,7 +51,7 @@ bool a740_preamble_consts_enabled() {
+     return sEnabled;
+ }
+ 
+-constexpr const char *kRevisionPrefix = "air-to-nir-v36-a725noep-ssbo-texpres-up67";
++constexpr const char *kRevisionPrefix = "air-to-nir-v36-a725noep-ssbo-texpres-up67-fx415";
+ constexpr const char *kRevisionMesaSuffix = "+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index eaabb70..3a2226b 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -4294,6 +4294,28 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                  static_cast<uint64_t>(fb_fetch_barrier_count) * gmem_active_tiles > fb_barrier_tile_limit)) {
+                                 fb_fetch_pre_vsc_demote = true;
+                             }
++                            // fuxi r383: the compositor's glass passes are full-screen load+store FB-fetch passes of few draws on the
++                            // LINEAR scanout surface; the 2-4 tile GMEM load/store alone costs ~0.7-0.9 ms each, 5-7 times a frame
++                            // (r382). Draw them in SYSMEM.
++                            // r385: only passes that resume a surface an earlier pass of this batch drew (the first, full-screen pass has large
++                            // overlaps and is faster in GMEM: 0.9-1.1 ms against 1.3-1.9).
++                            bool resumes_target = false;
++                            for (uint32_t j = 0u; j < ci && !resumes_target; ++j) {
++                                if (commands[j].opcode != NM_CMD_BEGIN_PASS ||
++                                    commands[j].payload_bytes < sizeof(NmRenderPassBeginPayload)) continue;
++                                NmRenderPassBeginPayload prev{};
++                                std::memcpy(&prev, batch_bytes + hdr.payload_offset + commands[j].payload_offset, sizeof(prev));
++                                resumes_target = prev.color_count >= 1u && prev.colors[0].va == rp.colors[0].va;
++                            }
++                            if (resumes_target &&
++                                limits.chip_id == NM_ADRENO740_CHIP_ID && gmem_active_tiles > 1u && pass_draw_count <= 96u &&
++                                rp.color_count == 1u && !rp.has_depth_stencil &&
++                                (rp.sample_count ? rp.sample_count : 1u) == 1u &&
++                                rp.colors[0].va != 0ULL && rp.colors[0].layout == NM_LAYOUT_LINEAR &&
++                                rp.colors[0].load_action == NM_LOAD_ACTION_LOAD &&
++                                rp.colors[0].store_action == NM_STORE_ACTION_STORE) {
++                                fb_fetch_pre_vsc_demote = true;
++                            }
+                         }
+                         // SB6_FS_TEX reload points: when the body binds framebuffer-fetch pipelines,
+                         // split it right after each such bind and emit the load from IB1 between the
+@@ -5122,6 +5144,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 pe.mrt = static_cast<uint16_t>(rp.color_count);
+                                 pe.tiles = static_cast<uint16_t>(std::min<uint32_t>(gmem_active_tiles, 65535u));
+                                 pe.flags = pack_rp_prof_flags(rp, run_hw_vsc, gmem_lrz_was_active);
++                                if (is_fb_fetch_pass) pe.flags |= (1u << 10);   // fuxi r383: F in the pass profile
+                                 pe.c0_fmt = rp.color_count > 0u ? rp.colors[0].pixel_format : 0u;
+                                 pe.ds_fmt = rp.has_depth_stencil ? rp.depth_stencil.pixel_format : 0u;
+                                 pe.ts_start_slot = prof_gmem_start;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 3f82df5..eb5a85f 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -38854,6 +38854,7 @@ static Class nm_v2_metal_device_class(void) {
+     return deviceCls;
+ }
+ 
++extern "C" void fuxi_nm_render_server_setup(void);
+ @implementation NativeAdrenoMetalDevice
+ 
+ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+@@ -38872,6 +38873,7 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+     if (!port || !nm_check_publish_marker()) {
+         return nil;
+     }
++    fuxi_nm_render_server_setup();   // fuxi: 8-bit framebuffer (RGhA goes through the slow, grey CPU copy)
+     NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
+     if (!state) {
+         return nil;

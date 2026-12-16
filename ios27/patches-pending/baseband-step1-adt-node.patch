@@ -1,0 +1,73 @@
+From bc50104363e994518422ca331bc76ccb3ade023a Mon Sep 17 00:00:00 2001
+From: Claude <claude@local>
+Date: Tue, 8 Dec 2026 15:06:49 +0900
+Subject: [PATCH] baseband step 1: ADT /baseband from Apple's V57AP DeviceTree
+ (24A446) + workflow emits it
+
+---
+ .github/workflows/package.yml                  |  6 ++++++
+ board.toml                                     | 18 ++++++++++++++++++
+ .../ios-27.0.1-24A446-v57ap/profile.toml       |  1 +
+ 3 files changed, 25 insertions(+)
+
+diff --git a/.github/workflows/package.yml b/.github/workflows/package.yml
+index db522ad..d581a18 100644
+--- a/.github/workflows/package.yml
++++ b/.github/workflows/package.yml
+@@ -44,6 +44,12 @@ jobs:
+           ref: e6363b89b1dfa90770da61033a337e2fd5e81680
+           path: UniXNU
+           submodules: recursive
++      - name: emit the configured /baseband ADT node (fuxi baseband step 1)
++        run: |
++          f=UniXNU/scripts/unixnu/devicetree.py
++          grep -q "for name in ('defaults', 'options', 'product', 'buttons'):" "$f"
++          sed -i "s/for name in ('defaults', 'options', 'product', 'buttons'):/for name in ('defaults', 'options', 'product', 'buttons', 'baseband'):/" "$f"
++          grep -q "'buttons', 'baseband'" "$f"
+       - name: update Adreno740 to upstream PR #37 (fabdf17)
+         run: |
+           git -C UniXNU/drivers/Adreno740 fetch --depth 1 origin fabdf173f4de125f4e5d09c961539658694e95f6
+diff --git a/board.toml b/board.toml
+index 1bd8785..73e5147 100644
+--- a/board.toml
++++ b/board.toml
+@@ -257,6 +257,24 @@ model = "V57AP"
+ # V57AP's 402x874 pt (2622), so the status bar, widgets and SpringBoard are not squeezed; scanout stays 1:1.
+ "artwork-device-subtype" = 2436
+ 
++# fuxi baseband step 1 (Claude 2026-12-08): launchd loads the cellular CommCenter job only when the device tree has /baseband
++# (_LimitLoadToDeviceTree baseband). Without it CommCenter never starts (stage 7 v4 log: "FUXI_DT: /baseband is NOT in the device
++# tree", "CommCenter is NOT running at 120 s", "0 host NAS clients") and AppleBaseband reports "config MISSING".
++# Values verbatim from Apple's own iOS 27 DeviceTree.v57ap.im4p (24A446, sha f529f752..., the profile's fetched DeviceTree):
++# /baseband device_type, compatible, class, config, default-options; /product baseband-chipset = mav25. Apple's GPIO/PMU/SPMI
++# function-* and phandle properties are left out: they point at Apple hardware fuxi does not have.
++# UniXNU's devicetree.py emits only defaults/options/product/buttons, so the workflow adds 'baseband' to that list.
++[adt.baseband.string]
++device_type = "baseband"
++compatible = "baseband,n41"
++
++[adt.baseband.u32]
++class = 3
++"default-options" = 4
++
++[adt.baseband.bytes]
++config = "fa000000f401000000000000e8030000640000006400000000000000000000000000000064000000"
++
+ [adt.buttons.string]
+ compatible = "buttons"
+ device_type = "buttons"
+diff --git a/os-profiles/ios-27.0.1-24A446-v57ap/profile.toml b/os-profiles/ios-27.0.1-24A446-v57ap/profile.toml
+index 8fe0a33..9843449 100644
+--- a/os-profiles/ios-27.0.1-24A446-v57ap/profile.toml
++++ b/os-profiles/ios-27.0.1-24A446-v57ap/profile.toml
+@@ -62,6 +62,7 @@ amfi-only-platform-code = 1
+ "board-id" = 8
+ 
+ [adt.product.string]
++"baseband-chipset" = "mav25"   # fuxi baseband step 1: Apple DeviceTree.v57ap value (24A446)
+ "unique-model" = "V57AP"
+ "product-name" = "iPhone 17"
+ "product-description" = "iPhone 17"
+-- 
+2.53.0
+

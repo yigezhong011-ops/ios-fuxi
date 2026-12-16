@@ -1,0 +1,32 @@
+From 7c642aedcc013995c1d34a6947b6b336df157eb5 Mon Sep 17 00:00:00 2001
+From: root <root@LAPTOP-3G74F2B6.localdomain>
+Date: Tue, 8 Dec 2026 23:12:33 +0900
+Subject: [PATCH] adt: port upstream 3b0c892 + 4ba07af root identity
+ (serial-number, model-number MG6X4, region-info CH/A, regulatory A3521)
+
+---
+ board.toml | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/board.toml b/board.toml
+index 73e5147..c64df39 100644
+--- a/board.toml
++++ b/board.toml
+@@ -234,6 +234,14 @@ first_lba = 3110976
+ last_lba = 61850618
+ lba_bytes = 4096
+ 
++# Ported verbatim from Mrioosts/UniXNU-fuxi 3b0c892 + 4ba07af (2026-12-08): synthetic identity for IOPlatformExpertDevice /
++# MobileGestalt (Settings > About, Legal & Regulatory, USB lockdownd, account services).
++[adt.root.string]
++"serial-number" = "<serial>"
++"model-number" = "MG6X4"
++"region-info" = "CH/A"
++"regulatory-model-number" = "A3521"
++
+ [adt.chosen.u32]
+ # SM8550 has no Apple CTRR.
+ kernel-ctrr-to-be-enabled = 0
+-- 
+2.53.0
+

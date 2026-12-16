@@ -5,6 +5,7 @@ Reuses UniXNU/scripts/build-boot-runtime.py's exact plugin build, addon packagin
 CDHash verification without requiring a decrypted OS DMG mount.
 """
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -159,6 +160,20 @@ def adapt_fuxi_plugin(source):
     if source.count(entry) != 1:
         raise SystemExit('Cannot locate the AdrenoMetal render-server initialization')
     source = source.replace(entry, service_selection + '\n' + entry, 1)
+
+    # Ported verbatim from Mrioosts/UniXNU-fuxi 58bc9bb (12-14 Claude): disable in-process background shader priming
+    # inside backboardd by default (opt-in via gpu-prime=1): on iOS 27 (V57AP), native-metal-prime compiles giant unused
+    # OS .metallib shaders inside backboardd until Mesa Turnip ir3_spill exhausts backboardd's allocator (~15 min uptime)
+    # and dereferences NULL (SIGSEGV -> backboardd respawn -> lockscreen respring).
+    # On-demand shader compilation and persistent disk caching remain active.
+    prime_guard = '        if (!bootArgSet("gpu-prime=0")) pthread_create(&primer, &attributes, [](void *) -> void * {'
+    if source.count(prime_guard) != 1:
+        raise SystemExit('Cannot locate native-metal-prime guard in NativeAdrenoMetalPlugin.mm')
+    source = source.replace(
+        prime_guard,
+        '        if (bootArgSet("gpu-prime=1")) pthread_create(&primer, &attributes, [](void *) -> void * {',
+        1,
+    )
 
     # Capture the error from the actual attempt. A skipped directory or an
     # Objective-C exception does not set the bridge's thread-local error.
@@ -795,7 +810,25 @@ static void *fuxiAodReport(void *unused) {
     }
     return NULL;
 }
+static id (*fuxiOrigHdrMetalCtxInit)(id, SEL);
+static id fuxiHdrMetalCtxInit(id self, SEL cmd) {
+    // Ported from Mrioosts/UniXNU-fuxi daac3e6: AdrenoMetal lacks MTLArgumentEncoder,
+    // so returning nil from -[HDRMetalContext init] triggers ImageIO's built-in SIMD fallback cleanly.
+    (void)cmd;
+    if (self) CFRelease((__bridge CFTypeRef)self);
+    return nil;
+}
+static void fuxiHookImageIOHdr(void) {
+    if (fuxiOrigHdrMetalCtxInit) return;
+    Class cls = objc_getClass("HDRMetalContext");
+    if (!cls) return;
+    Method m = class_getInstanceMethod(cls, sel_registerName("init"));
+    if (m && method_getNumberOfArguments(m) == 2) {
+        fuxiOrigHdrMetalCtxInit = (id (*)(id, SEL))method_setImplementation(m, (IMP)fuxiHdrMetalCtxInit);
+    }
+}
 __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
+    fuxiHookImageIOHdr();
     if (!strcmp(getprogname(), "backboardd")) {
         fuxiHookAod();
         for (int i = 1; i <= 20; ++i)
@@ -810,9 +843,15 @@ __attribute__((constructor)) static void fuxiStatusBarLayout(void) {
     fuxiHookStatusBars();
     // StatusKitUI may load after this plugin: retry a few times on the main queue (no work inside dyld callbacks).
     for (int i = 1; i <= 5; ++i)
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ fuxiHookStatusBars(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ fuxiHookStatusBars(); fuxiHookImageIOHdr(); });
 }
 '''
+    snap_inc = Path(__file__).resolve().parent.parent / 'package/SnapshotFormat.inc'
+    if snap_inc.is_file():
+        source = source + '\n' + snap_inc.read_text()
+    splash_inc = Path(__file__).resolve().parent.parent / 'package/FuxiSplashClear.inc'   # 12-14 Claude
+    if splash_inc.is_file():
+        source = source + '\n' + splash_inc.read_text()
     return source
 
 
@@ -895,6 +934,13 @@ def main():
     parser.add_argument('--bluetooth', action='store_true', help='Bundle signed QcaBluetooth userspace, WCN7850 BT firmware, and BTAudioHALPlugin.driver')
     parser.add_argument('--qca-bluetooth', type=Path, default=None, help='Path to QcaBluetooth checkout')
     parser.add_argument('--os-bt-dir', type=Path, default=None, help='Cached OS bluetoothd + BTAudioHALPlugin.driver root')
+    # Apple ID stack: ported verbatim from Mrioosts/UniXNU-fuxi main (8dc6f2a, build-fuxi-gpu-addon.py).
+    parser.add_argument('--appleid', action='store_true', help='Bundle signed libFuxiAppleID.dylib (+ optional Absinthe relay config / fuxi-fpengine)')
+    parser.add_argument('--absinthe-relay', default='', help='Optional Mac Absinthe relay host[:port] for libFuxiAppleID.dylib')
+    parser.add_argument('--fpengine-bin', type=Path, default=None, help='Optional prebuilt arm64 fuxi-fpengine binary')
+    parser.add_argument('--fp-engines-dir', type=Path, default=None, help='Optional directory containing libCoreADI.so / libstoreapi.so')
+    parser.add_argument('--sapd-bin', type=Path, default=None, help='Optional prebuilt arm64 sapd executable for App Store SAP/Mescal')
+    parser.add_argument('--sapd-home-dir', type=Path, default=None, help='Optional sapd-home directory containing Library/Caches/ipatool/sap/apple-assets-v2/*')
     args = parser.parse_args()
 
     device = Path(__file__).resolve().parents[1]
@@ -923,16 +969,132 @@ def main():
     #    configure CA_DISPLAY_EDR_HEADROOM / CA_FP16_MIN_HEADROOM / CA_ALLOW_EDR_MIRRORING safely.
     frontend = unixnu / 'drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm'
     plugin_mm = unixnu / 'drivers/AdrenoMetal/NativeAdrenoMetalPlugin.mm'
+    # Ported from Mrioosts/UniXNU-fuxi 28d961a (12-14 Claude): metal2vulkan buffer parameter base alignment capped at
+    # 4 bytes, so backboardd's 4-byte-aligned uniform ring offsets are no longer refused (BufferOffsetAlignment).
+    bridge_script = unixnu / 'scripts/build-adreno-metal-bridge.py'
+    m2v_align_patch = device / 'patches/metal2vulkan-4b-buffer-alignment.patch'
     restores = []
+    m2v_patched = False
     try:
         if args.target in ('ios', 'ios27'):
+            if not m2v_align_patch.is_file():
+                raise SystemExit(f'fuxi gpu addon: missing patch {m2v_align_patch}')
+            if bridge_script.is_file():
+                btext = bridge_script.read_text()
+                b_old = "    '0096-consumer-worker-start.patch',\n]]"
+                b_new = (
+                    "    '0096-consumer-worker-start.patch',\n"
+                    f"]] + [Path({str(m2v_align_patch)!r})]"
+                )
+                if b_old not in btext:
+                    raise SystemExit('fuxi gpu addon: build-adreno-metal-bridge.py PATCHES anchor not found')
+                restores.append((bridge_script, btext))
+                bridge_script.write_text(btext.replace(b_old, b_new, 1))
+                m2v_patched = True
             if frontend.is_file():
                 text = frontend.read_text()
+                updated = text
                 old = 'if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|MTLBarrierScopeRenderTargets))'
                 new = 'if(scope&~(MTLBarrierScopeBuffers|MTLBarrierScopeTextures|(MTLBarrierScope)(1UL<<2)))'
-                if old in text:
+                if old in updated:
+                    updated = updated.replace(old, new, 1)
+                # Ported from Mrioosts/UniXNU-fuxi 153a530 (Weather crash): Apple <Metal/MTLLibrary.h> declares
+                # MTLFunctionConstant.required without getter=isRequired; Weather (com.apple.weather) and Metal shader
+                # introspection invoke -[MTLFunctionConstant required].
+                old_fc = (
+                    '@property(nonatomic,getter=isRequired) BOOL required;\n'
+                    '@end\n'
+                    '@implementation NBFunctionConstant\n'
+                    '@end'
+                )
+                new_fc = (
+                    '@property(nonatomic) BOOL required;\n'
+                    '@end\n'
+                    '@implementation NBFunctionConstant\n'
+                    '-(BOOL)isRequired {return _required;}\n'
+                    '@end'
+                )
+                if old_fc in updated:
+                    updated = updated.replace(old_fc, new_fc, 1)
+                # Ported from Mrioosts/UniXNU-fuxi 760e54d: fix permanent MTLCommandQueue FIFO deadlock in
+                # backboardd when a command buffer is enqueued (QuartzCore calls [cb enqueue] on every CB)
+                # and then refused locally (self.encodeFailure != nil). Keeping enqueue state in ObjC (while
+                # still running encodeDrain()) lets WorkState::commit() push only valid committed CBs
+                # atomically and ensures refused/abandoned CBs drop cleanly without wedging waitUntilScheduled().
+                old_cb_props = '@property(atomic) BOOL committed,failedLocally;'
+                new_cb_props = '@property(atomic) BOOL committed,failedLocally,fuxiEnqueued;'
+                if old_cb_props in updated:
+                    updated = updated.replace(old_cb_props, new_cb_props, 1)
+                old_cb_refuse = (
+                    '- (void)refuse:(NSString *)what {\n'
+                    ' if(!self.encodeFailure){self.encodeFailure=what;NBLOG(@"native-metal: command buffer refused: %@",what);}'
+                )
+                new_cb_refuse = (
+                    '- (void)refuse:(NSString *)what {\n'
+                    ' if(!self.encodeFailure){\n'
+                    '  self.encodeFailure=what;\n'
+                    '  NBLOG(@"native-metal: command buffer refused: %@",what);\n'
+                    '  static std::atomic<uint32_t> fuxiRefuseCount{0};\n'
+                    '  const uint32_t n=fuxiRefuseCount.fetch_add(1,std::memory_order_relaxed)+1;\n'
+                    '  if(n<=16 || (n%64)==0)os_log_error(OS_LOG_DEFAULT,"[fuxi-metal-refuse] %s #%u: %{public}s",getprogname(),n,what.UTF8String?:"?");\n'
+                    ' }'
+                )
+                if old_cb_refuse in updated:
+                    updated = updated.replace(old_cb_refuse, new_cb_refuse, 1)
+                old_cb_status = (
+                    '- (MTLCommandBufferStatus)status {\n'
+                    ' if(self.failedLocally)return MTLCommandBufferStatusError;'
+                )
+                new_cb_status = (
+                    '- (MTLCommandBufferStatus)status {\n'
+                    ' if(self.failedLocally)return MTLCommandBufferStatusError;\n'
+                    ' if(!self.committed && self.fuxiEnqueued)return MTLCommandBufferStatusEnqueued;'
+                )
+                if old_cb_status in updated:
+                    updated = updated.replace(old_cb_status, new_cb_status, 1)
+                old_cb_enqueue = (
+                    '- (void)enqueue {\n'
+                    ' if(self.committed){[self refuse:@"enqueue after commit"];return;}\n'
+                    ' encodeDrain();\n'
+                    ' if(!nmb_command_buffer_enqueue(_handle))[self refuse:[@"enqueue: " stringByAppendingString:lastError()]];\n'
+                    '}'
+                )
+                new_cb_enqueue = (
+                    '- (void)enqueue {\n'
+                    ' if(self.committed){[self refuse:@"enqueue after commit"];return;}\n'
+                    ' encodeDrain();\n'
+                    ' self.fuxiEnqueued=YES;\n'
+                    '}'
+                )
+                if old_cb_enqueue in updated:
+                    updated = updated.replace(old_cb_enqueue, new_cb_enqueue, 1)
+                # Ported from Mrioosts/UniXNU-fuxi a79d89c: reject ImageIO.framework metallib / binary archive
+                # on first-call -[HDRMetalContext init] so even the very first HDR decode falls back to SIMD cleanly.
+                old_lib_file = (
+                    '- (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error {\n'
+                    ' NSData *bytes=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:error]:nil;'
+                )
+                new_lib_file = (
+                    '- (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)error {\n'
+                    ' if(path && [path containsString:@"/ImageIO.framework/"]){if(error)*error=nbError(@"ImageIO HDR Metal disabled on AdrenoMetal");return nil;}\n'
+                    ' NSData *bytes=path?[NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:error]:nil;'
+                )
+                if old_lib_file in updated:
+                    updated = updated.replace(old_lib_file, new_lib_file, 1)
+                old_bin_arch = (
+                    '- (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error {\n'
+                    ' if(d.url && !d.url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}'
+                )
+                new_bin_arch = (
+                    '- (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error {\n'
+                    ' if(d.url && !d.url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}\n'
+                    ' if(d.url && d.url.path && [d.url.path containsString:@"/ImageIO.framework/"]){if(error)*error=nbError(@"ImageIO HDR Metal disabled on AdrenoMetal");return nil;}'
+                )
+                if old_bin_arch in updated:
+                    updated = updated.replace(old_bin_arch, new_bin_arch, 1)
+                if updated != text:
                     restores.append((frontend, text))
-                    frontend.write_text(text.replace(old, new, 1))
+                    frontend.write_text(updated)
             if plugin_mm.is_file():
                 text = plugin_mm.read_text()
                 old_qc = (
@@ -950,15 +1112,42 @@ def main():
                     '        // The stored option values and the framebuffer branch are addresses of iPadOS 27\'s QuartzCore (24A446).'
                 )
                 adapted = adapt_fuxi_plugin(text.replace(old_qc, new_qc, 1))
+                dl_inc = device / 'package/DisplayLinks.inc'
+                if dl_inc.is_file():
+                    adapted = adapted + '\n' + dl_inc.read_text()
+                fluid_inc = device / 'package/FluidSpeed.inc'   # fuxi 12-12: SpringBoard fluid animations faster, 120 Hz
+                if fluid_inc.is_file():
+                    adapted = adapted + '\n' + fluid_inc.read_text()
                 restores.append((plugin_mm, text))
                 plugin_mm.write_text(adapted)
 
         plugin = mod.build_plugin(args.target)
+        # 12-15 NativeMetal trial (Claude, user approved): NM_BUNDLE=<dir of a NativeAdrenoMetal.bundle built from
+        # UniXNU/NativeMetal for iOS 27> packs that bundle instead of the metal2vulkan + Turnip one. Unset = unchanged.
+        nm_bundle = os.environ.get('NM_BUNDLE')
+        if nm_bundle:
+            import shutil as _sh
+            nm_plugin = out_addon.parent / 'nm-plugin'
+            if nm_plugin.exists():
+                _sh.rmtree(nm_plugin)
+            _sh.copytree(plugin, nm_plugin, symlinks=True)
+            _sh.rmtree(nm_plugin / 'NativeAdrenoMetal.bundle')
+            _sh.copytree(nm_bundle, nm_plugin / 'NativeAdrenoMetal.bundle', symlinks=True)
+            plugin = nm_plugin
+            print(f'NM_BUNDLE: packing NativeMetal bundle from {nm_bundle}', flush=True)
     finally:
         for path, original in restores:
             path.write_text(original)
+        if m2v_patched:
+            m2v_cache = unixnu / '.cache/gpu-reference/metal2vulkan'
+            if (m2v_cache / '.git').exists():
+                subprocess.run(
+                    ['git', '-C', str(m2v_cache), 'checkout', '--', 'crates/metal2vulkan/src/memory/plan.rs'],
+                    check=False,
+                )
     wifi_report = None
     wifi_cache_report = None
+    appleid_report = None
     with tempfile.TemporaryDirectory(prefix='fuxi-gpu-addon-', dir=out_addon.parent) as td:
         work = Path(td)
         candidate_addon = work / 'gpuaddon.bin'
@@ -968,6 +1157,39 @@ def main():
             env=dict(os.environ, ADRENO_PLUGIN_DIR=str(plugin)),
             check=True,
         )
+        appleid_daemons_dir = None
+        if args.appleid and args.target != 'macos27':
+            appleid_dir = work / 'appleid'
+            appleid_cmd = [
+                sys.executable, str(device / 'scripts/build-appleid-userspace.py'),
+                str(appleid_dir), args.target,
+            ]
+            if args.absinthe_relay:
+                appleid_cmd += ['--absinthe-relay', args.absinthe_relay]
+            if args.fpengine_bin is not None:
+                appleid_cmd += ['--fpengine-bin', str(args.fpengine_bin)]
+            if args.fp_engines_dir is not None:
+                appleid_cmd += ['--fp-engines-dir', str(args.fp_engines_dir)]
+            if args.sapd_bin is not None:
+                appleid_cmd += ['--sapd-bin', str(args.sapd_bin)]
+            if args.sapd_home_dir is not None:
+                appleid_cmd += ['--sapd-home-dir', str(args.sapd_home_dir)]
+            subprocess.run(appleid_cmd, cwd=device, check=True)
+            appleid_report = json.loads((appleid_dir / 'report.json').read_text())
+            appleid_dirs = []
+            for prefix, relative in appleid_report.get('directories', {}).items():
+                appleid_dirs += [prefix, str(appleid_dir / relative)]
+            if appleid_dirs:
+                appleid_addon = work / 'gpuaddon-appleid.bin'
+                subprocess.run(
+                    [sys.executable, str(unixnu / 'scripts/addon-add-dir.py'),
+                     str(candidate_addon), str(appleid_addon), *appleid_dirs],
+                    cwd=unixnu,
+                    check=True,
+                )
+                candidate_addon = appleid_addon
+            if (appleid_dir / 'daemons').is_dir():
+                appleid_daemons_dir = appleid_dir / 'daemons'
         if args.wifi:
             wifi_dir = work / 'wifi'
             subprocess.run(
@@ -977,6 +1199,9 @@ def main():
                 check=True,
             )
             wifi_report = json.loads((wifi_dir / 'report.json').read_text())
+            if appleid_daemons_dir is not None:
+                for plist_file in sorted(appleid_daemons_dir.glob('*.plist')):
+                    shutil.copy2(plist_file, wifi_dir / 'daemons' / plist_file.name)
             extra = []
             if wifi_report.get('firmware_prefix'):
                 extra += [wifi_report['firmware_prefix'], str(wifi_dir / 'firmware')]
@@ -987,6 +1212,25 @@ def main():
                 wifi_cache_report = mod.merge_launchd_cache(
                     plist_path, wifi_dir / 'daemons', wifi_dir / 'xpc/launchd.plist',
                 )
+                # fuxi 12-10: FUXI_CC_DEBUG_LOG=1 (diagnostic builds only) runs CommCenter with OS_ACTIVITY_MODE=debug, so BootModule's
+                # debug-level state lines ("transport is ready", "boot state changing") reach the log stream; the Data-side logging
+                # preference plists are not read on this port. Off by default: daily images keep CommCenter's normal logging.
+                # Set here, not through merge_launchd_cache's job_environment: the OS has two jobs labelled com.apple.CommCenter
+                # (com.apple.CommCenter.plist and -noncellular.plist, picked by the device tree) and that helper wants exactly one.
+                if os.environ.get('FUXI_CC_DEBUG_LOG') == '1':
+                    import plistlib
+                    cache_path = wifi_dir / 'xpc/launchd.plist'
+                    cache = plistlib.loads(cache_path.read_bytes())
+                    hits = 0
+                    for job in cache.get('LaunchDaemons', {}).values():
+                        if job.get('Label') == 'com.apple.CommCenter':
+                            job.setdefault('EnvironmentVariables', {})['OS_ACTIVITY_MODE'] = 'debug'
+                            hits += 1
+                    if not hits:
+                        raise SystemExit('FUXI_CC_DEBUG_LOG=1 but no com.apple.CommCenter job in the launchd cache')
+                    cache_path.write_bytes(plistlib.dumps(cache, fmt=plistlib.FMT_BINARY, sort_keys=False))
+                    wifi_cache_report['fuxi_cc_debug_log'] = hits
+                    print(f'fuxi: CommCenter OS_ACTIVITY_MODE=debug in {hits} jobs (FUXI_CC_DEBUG_LOG=1)', flush=True)
                 wifi_cache_report.update(mod.sign_launchd_cache(wifi_dir / 'xpc/launchd.plist'))
                 extra += ['xpc', str(wifi_dir / 'xpc')]
             combined_addon = work / 'gpuaddon-wifi.bin'
@@ -1072,7 +1316,16 @@ def main():
             struct.pack_into('<IIQ', cur, 8, cur_count + bt_added, cur_res, len(cur))
             candidate_addon.write_bytes(cur)
             print(f'PASS: appended QcaBluetooth runtime + firmware ({bt_added} files) into NGPUADD2 ({len(cur)} bytes)')
-        hashes = mod.addon_hashes(candidate_addon, work / 'addon')
+        # sapd-home holds Apple's unchanged macOS SAP assets (x86_64 Mach-O that sapd loads into Unicorn, never run
+        # natively); their Apple signature fails the host's strict check, so list them the way upstream lists AppSync's
+        # nested system Mach-Os (Mrioosts build-fuxi-gpu-addon.py system_executables) instead of re-signing them.
+        system_executables = {}
+        if getattr(args, 'sapd_home_dir', None) is not None and args.sapd_home_dir.is_dir():
+            for fp in sorted(args.sapd_home_dir.expanduser().resolve().rglob('*')):
+                if fp.is_file() and fp.read_bytes()[:4] in (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe'):
+                    rel = fp.relative_to(args.sapd_home_dir.expanduser().resolve()).as_posix()
+                    system_executables['sapd-home/' + rel] = hashlib.sha256(fp.read_bytes()).hexdigest()
+        hashes = mod.addon_hashes(candidate_addon, work / 'addon', system_executables=system_executables or None)
         if not hashes:
             raise SystemExit('No verified executable CDHashes extracted from GPU addon')
         if args.bluetooth:
@@ -1102,6 +1355,33 @@ def main():
                 struct.pack_into('<IIQ', cur, 8, cur_count + hal_added, cur_res, len(cur))
                 candidate_addon.write_bytes(cur)
                 print(f'PASS: appended Apple-signed BTAudioHALPlugin.driver ({hal_added} files) after owner-trust scan ({len(cur)} bytes)')
+        if os.environ.get('FUXI_CAMERA_HAL') == '1' and args.target != 'macos27':
+            cam_dir = work / 'camera-hal'
+            subprocess.run([sys.executable, str(device / 'scripts/build-camera-hal.py'), str(cam_dir), args.target], check=True)
+            cam_rep = json.loads((cam_dir / 'report.json').read_text())
+            v57_cache = unixnu / f'out/fuxi/{args.os}/fuxi/os-camera-v57'
+            if not (v57_cache / 'CameraSetup.plist').is_file():
+                dmg = next((x for x in (unixnu / 'out/ipsw').rglob('*.dmg') if x.stat().st_size > 500_000_000), None)
+                if dmg is not None:
+                    mnt = work / 'cam-osmnt'
+                    mnt.mkdir(parents=True, exist_ok=True)
+                    subprocess.run(['hdiutil', 'attach', '-readonly', '-nobrowse', '-mountpoint', str(mnt), str(dmg)], check=True, stdout=subprocess.DEVNULL)
+                    try:
+                        src_v57 = mnt / 'System/Library/PrivateFrameworks/CMCapture.framework/V57'
+                        if src_v57.is_dir():
+                            v57_cache.mkdir(parents=True, exist_ok=True)
+                            for pf in src_v57.glob('*.plist'):
+                                shutil.copy2(pf, v57_cache / pf.name)
+                    finally:
+                        subprocess.run(['hdiutil', 'detach', str(mnt), '-force'], check=False, stdout=subprocess.DEVNULL)
+            app_cmd = [sys.executable, str(device / 'scripts/append-camera-addon.py'), '--target', args.target]
+            if (v57_cache / 'CameraSetup.plist').is_file():
+                app_cmd += ['--os-camera-v57', str(v57_cache)]
+            app_cmd.append(str(candidate_addon))
+            subprocess.run(app_cmd, check=True)
+            if cam_rep['cdhash'] not in hashes:
+                hashes.append(cam_rep['cdhash'])
+            print(f"PASS: bundled ISP.mediacapture ({cam_rep['cdhash']}) + V57 plists via FUXI_CAMERA_HAL=1")
         candidate_trust = work / 'owner-trust.bundle'
         subprocess.run(
             [sys.executable, str(unixnu / 'scripts/trust-append-module.py'), str(apple_trust), str(candidate_trust), *hashes],
@@ -1123,6 +1403,8 @@ def main():
         report['wifi'] = wifi_report
     if wifi_cache_report is not None:
         report['wifi_launchd_cache'] = wifi_cache_report
+    if appleid_report is not None:
+        report['appleid'] = appleid_report
     out_addon.with_suffix('.json').write_text(json.dumps(report, indent=2) + '\n')
     print(f'PASS: fuxi GPU+WiFi addon ({out_addon.stat().st_size} bytes) + owner trust ({len(hashes)} CDHashes)')
 

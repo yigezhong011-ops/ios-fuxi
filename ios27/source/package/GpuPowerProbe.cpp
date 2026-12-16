@@ -59,6 +59,7 @@
 #include <string.h>
 extern "C" {
 #include "GpuPowerBoard.h"
+#include "GpuLlcc.h"   // 12-14 Claude: SM8550 GPU LLCC, ported verbatim from UniXNU-sheng PR 183 (1247dd5)
 }
 
 #include "NativeAdrenoGmuContext.h"
@@ -618,7 +619,7 @@ void zapRow() {
     setRow(2, row);
 }
 void zapEnd() {
-    IOSleep(2000);
+    // 12-10: upstream b638503 (Mrioosts) dropped the 2 s sleep here; it only delayed boot.
     native_gpu_zap_free[1] = &vm_page_free_count ? vm_page_free_count : 0;
     zapRow();
 }
@@ -1411,6 +1412,9 @@ void publishMetal() {
     // the original profiles name no class of this driver, and any Metal client (the wallpaper's poster extensions, widgets, icons) runs the plugin.
     accelerator->setProperty("NativeSandboxGrantProcess", "*");
     accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+    // Kerfand r215: OpenGL ES (libGFXShared) finds its renderer through these keys; iOS 27's GLES runs on Metal.
+    accelerator->setProperty("IOGLESMetalBundleName", "AppleMetalGLRenderer");
+    accelerator->setProperty("IOGLESDefaultUseMetal", kOSBooleanTrue);
     gMetalStage = 4; native_gpu_metal_stage = 4;
     IOService *attachParent = native_adreno_published_service ? native_adreno_published_service() : nullptr;
     if (!attachParent) attachParent = IOService::getPlatform();
@@ -1591,9 +1595,86 @@ void ipiSelfTest() {
 }
 void startHeartbeatThread();
 void startGpuDcvs();
+void startFuxiStat();
+// SM8550 GPU LLCC (SCID 9 Graphics 3,096 KiB + SCID 11 HTW 512 KiB + GBIF_SCACHE_CNTL0/1).
+// Boot-arg `gpu-llcc=1` turns it on. sheng defaults ON; fuxi starts at default OFF for an A/B test (12-14 Claude).
+extern "C" {
+volatile uint32_t native_gpu_llcc[SHENG_LLCC_TEL_COUNT];
+}
+ShengGpuLlccSliceState gLlccGpuState, gLlccHtwState;
+uint32_t gLlccReprograms;
+struct LlccMapCache {
+    static constexpr unsigned kCap = 20u;
+    uint64_t phys[kCap];
+    uintptr_t va[kCap];
+    OSSharedPtr<IOMemoryMap> maps[kCap];
+    unsigned count = 0u;
+    uintptr_t lookup(uint64_t addr, bool forWrite) {
+        const uint64_t page = addr & ~uint64_t(0xfffull);
+        const bool isBroadcast = page >= SHENG_LLCC_BROADCAST && page < SHENG_LLCC_BROADCAST + 0x200000ull;
+        const bool isBank = page >= SHENG_LLCC_BASE && page < SHENG_LLCC_BROADCAST;
+        if (forWrite && !isBroadcast) return 0u;
+        if (!isBroadcast && !isBank) return 0u;
+        for (unsigned i = 0u; i < count; ++i) {
+            if (phys[i] == page) return va[i];
+        }
+        if (count >= kCap) return 0u;
+        IODeviceMemory *mem = IODeviceMemory::withRange(page, 0x1000);
+        if (!mem) return 0u;
+        const IOOptionBits opts = kIOMapAnywhere | kIOMapInhibitCache | (isBroadcast ? 0u : kIOMapReadOnly);
+        maps[count] = OSSharedPtr<IOMemoryMap>(mem->map(opts), OSNoRetain);
+        mem->release();
+        if (!maps[count]) return 0u;
+        const uintptr_t baseVa = static_cast<uintptr_t>(maps[count]->getVirtualAddress());
+        phys[count] = page;
+        va[count] = baseVa;
+        ++count;
+        return baseVa;
+    }
+};
+int llccRead32(void *cookie, uint64_t phys, uint32_t *out) {
+    if (!cookie || !out || (phys & 3u)) return -1;
+    const uintptr_t base = static_cast<LlccMapCache *>(cookie)->lookup(phys, false);
+    if (!base) return -1;
+    *out = *reinterpret_cast<volatile uint32_t *>(base + (phys & 0xffcu));
+    return 0;
+}
+int llccWrite32(void *cookie, uint64_t phys, uint32_t value) {
+    if (!cookie || (phys & 3u)) return -1;
+    const uintptr_t base = static_cast<LlccMapCache *>(cookie)->lookup(phys, true);
+    if (!base) return -1;
+    *reinterpret_cast<volatile uint32_t *>(base + (phys & 0xffcu)) = value;
+    return 0;
+}
+int llccGpuRead32(void *, uint32_t regDword, uint32_t *out) {
+    return gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuGpu, size_t(regDword) * 4u, out);
+}
+int llccGpuWrite32(void *, uint32_t regDword, uint32_t value) {
+    return gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuGpu, size_t(regDword) * 4u, value);
+}
+void llccBarrier(void *) { __asm__ volatile("dsb sy" ::: "memory"); }
+void llccDelayUs(void *, unsigned us) { IODelay(us); }
+void gpuConfigureLlcc(bool restarting) {
+    const bool enabled = bootArg("gpu-llcc", 0) != 0;
+    if (restarting) {
+        const ShengGpuLlccIo io{nullptr, nullptr, nullptr, llccGpuRead32, llccGpuWrite32, llccBarrier, llccDelayUs};
+        (void)sheng_gpu_llcc_reprogram_on_restart(&io, enabled, &gLlccGpuState, &gLlccHtwState,
+                                                  &gLlccReprograms, native_gpu_llcc);
+        return;
+    }
+    LlccMapCache cache{};
+    const ShengGpuLlccIo io{&cache, llccRead32, llccWrite32, llccGpuRead32, llccGpuWrite32, llccBarrier, llccDelayUs};
+    sheng_gpu_llcc_configure(&io, enabled, &gLlccGpuState, &gLlccHtwState, &gLlccReprograms, native_gpu_llcc);
+    const volatile uint32_t *t = native_gpu_llcc;
+    printf("[fuxi-llcc] en %u gpu stage %u htw stage %u ver %08x banks %u gpu %08x->%08x htw %08x->%08x route %08x %08x fail bank %u off %x obs %08x\n",
+           t[SHENG_LLCC_TEL_ENABLED], t[SHENG_LLCC_TEL_GPU_STAGE], t[SHENG_LLCC_TEL_HTW_STAGE], t[SHENG_LLCC_TEL_VERSION],
+           t[SHENG_LLCC_TEL_BANKS], t[SHENG_LLCC_TEL_GPU_BEFORE], t[SHENG_LLCC_TEL_GPU_AFTER], t[SHENG_LLCC_TEL_HTW_BEFORE],
+           t[SHENG_LLCC_TEL_HTW_AFTER], t[SHENG_LLCC_TEL_ROUTE0], t[SHENG_LLCC_TEL_ROUTE1], t[SHENG_LLCC_TEL_FAIL_BANK],
+           t[SHENG_LLCC_TEL_FAIL_OFF], t[SHENG_LLCC_TEL_FAIL_OBS]);
+}
 // hw_init (a6xx_gpu.c), A740 branches only, up to CP_SQE_INSTR_BASE; OOB GPU_SET is already held (mode 8). The restart after a hang runs
 // it again, as a6xx_recover's msm_gpu_hw_init does.
-void gpuHwInit() {
+void gpuHwInit(bool restarting = false) {
     gpuWr(A740_GBIF_HALT, 0); (void)gpuRd(A740_GBIF_HALT);
     gpuWr(A740_RBBM_GBIF_HALT, 0); (void)gpuRd(A740_RBBM_GBIF_HALT);
     gpuWr(A740_RBBM_SECVID_TSB_CNTL, 0);
@@ -1642,6 +1723,7 @@ void gpuHwInit() {
     gpuWr(A740_CP_APERTURE_CNTL_HOST, 0);           // PIPE_NONE
     gpuWr(A740_UCHE_MODE_CNTL, 3u << 21);
     gpuWr(A740_RBBM_NC_MODE_CNTL, 1);
+    gpuConfigureLlcc(restarting);
     // A7XX_INT_MASK: bits 1,6,7,8,9,15,17,20,22,23,24,25,28,29. Nothing services the GPU interrupt yet; status is polled.
     gpuWr(A740_RBBM_INT_0_MASK, 0x33d283c2);
     gpuWr64(A740_CP_SQE_INSTR_BASE, gGpuBuffers[0].iova);
@@ -1666,7 +1748,7 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     IODelay(100);
     gpuWr(A740_RBBM_SW_RESET_CMD, 0); (void)gpuRd(A740_RBBM_SW_RESET_CMD); IODelay(1);
     r[3] = gpuRd(A740_RBBM_STATUS);
-    gpuHwInit();
+    gpuHwInit(true);
     status = ring->restart(completed);
     if (status) return fail(3, status);
     gpuWr64(A740_CP_BV_RB_RPTR_ADDR, gGpuBuffers[2].iova + 8);
@@ -1804,6 +1886,7 @@ void gpuStart() {
         publishAndWrapperTest(selftest);
         if (bootArg("gpu-metal", 0) == 1) publishMetal();
         if (bootArg("gpu-dcvs", 0)) startGpuDcvs();
+        startFuxiStat();
     }
 }
 // GPU frequency governor (`gpu-dcvs=1`, after the Metal service is published): the GMU's XO power counter 0 counts 19.2 MHz
@@ -1845,6 +1928,9 @@ volatile uint32_t native_gpu_dcvs_reasons[9];
 // 191 s), so some window in every 80 ms shows work there and the GPU never counts as rested; [1] to [3] tell which kind of work.
 volatile uint32_t native_gpu_dcvs_windows[8];
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
+// fuxi: FuxiTouchProbe.cpp's publish() adds 2 per touch frame; NativeHidInput's event [6] never moves on iOS 27 (FTS path).
+extern volatile uint32_t native_touch_seq __attribute__((weak_import));
+extern volatile uint64_t native_legacy_last_display_wait;            // fuxi: strongly defined in NativeLegacyDisplay.cpp
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out);   // fuxi: ThermalProbe.cpp is always linked
 }
 uint64_t gpuBusyTicks() {
@@ -1899,6 +1985,9 @@ void gpuPerfTick(uint64_t busyTicks) {
  lastBusy=busyTicks;
 }
 volatile bool gGpuDisplayPowered = true;
+static volatile uint32_t gGpuDcvsWakeSeq;
+static volatile uint32_t gGpuDcvsWantInputWake;
+static volatile uint32_t gGpuDcvsIdle;
 void gpuDcvsThread(void *, wait_result_t) {
     ShengGmuIo &io = gColdDevice.io;
     unsigned floor = bootArg("gpu-dcvs-min", 3);
@@ -1932,14 +2021,35 @@ void gpuDcvsThread(void *, wait_result_t) {
     unsigned spanAt = 0, keptAt = 0, spanActive = 0;
     uint32_t seen = 0, seenBusy = 0, seenFaint = 0, seenRing = 0, longestUs = 0, longestMHz = 0;
     uint64_t boostAbs = 0, touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
-    nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 300) * 1000000, &boostAbs);
+    // 12-10: 600 ms as upstream Mrioosts 1ace767 and Kerfand 3d1edfe; app opened 1.5 s after a close: 69-71 -> 77-83 frames in 1.3 s (2 runs each)
+    nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 1000) * 1000000, &boostAbs);
     nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
-    uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
+    auto touchCount = [&]() -> uint32_t {
+        return (&native_hid_input_events ? native_hid_input_events[6] : 0) + (&native_touch_seq ? native_touch_seq : 0);
+    };
+    uint32_t touches = touchCount();
     bool idle = false;
     const bool tracePerf=bootArg("gpu-perf",0)==1;unsigned perfTick=0;
     for (;;) {
         const bool dispOn = __atomic_load_n(&gGpuDisplayPowered, __ATOMIC_ACQUIRE);
-        IOSleep(dispOn ? 16 : 200);
+        const uint32_t sleepMs = dispOn ? 16u : 200u;
+        if (dispOn && boostAbs && &native_hid_input_events && cur < kGpuTop) {   // upstream 2d715f4
+            const uint32_t seenWake = __atomic_load_n(&gGpuDcvsWakeSeq, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&gGpuDcvsWantInputWake, 1u, __ATOMIC_SEQ_CST);
+            if (touchCount() != touches) {
+                __atomic_store_n(&gGpuDcvsWantInputWake, 0u, __ATOMIC_RELEASE);
+            } else {
+                assert_wait_timeout((event_t)&gGpuDcvsWakeSeq, THREAD_UNINT, sleepMs, kMillisecondScale);
+                if (__atomic_load_n(&gGpuDcvsWakeSeq, __ATOMIC_ACQUIRE) != seenWake || touchCount() != touches) {
+                    clear_wait(current_thread(), THREAD_AWAKENED);
+                } else {
+                    thread_block(THREAD_CONTINUE_NULL);
+                }
+                __atomic_store_n(&gGpuDcvsWantInputWake, 0u, __ATOMIC_RELEASE);
+            }
+        } else {
+            IOSleep(sleepMs);
+        }
         const uint64_t busy = gpuBusyTicks(), t = mach_absolute_time();
         if(tracePerf && !(++perfTick&1))gpuPerfTick(busy);
         uint64_t ns = 0;
@@ -1973,18 +2083,20 @@ void gpuDcvsThread(void *, wait_result_t) {
         uint64_t peak = 0;
         for (unsigned i = 0; i < keep; ++i) if (kept[i] > peak) peak = kept[i];
         runNs = busyNs * 100 >= ns * 95 ? runNs + ns : 0;
-        // Upstream PR #177 GPU DCVS (ThermalPolicy.h sheng_gpu_dcvs_decide). fuxi: the display-bound top lock (gpu-dcvs-display-top)
-        // is left out (upstream default off), so native_legacy_last_display_wait is not read here.
+        // Upstream PR #177 GPU DCVS (ThermalPolicy.h sheng_gpu_dcvs_decide): wire gpu-dcvs-display-top=1 to
+        // native_legacy_last_display_wait so active display-bound framing can lock top GPU clock on demand.
+        const uint64_t dispWait = __atomic_load_n(&native_legacy_last_display_wait, __ATOMIC_RELAXED);
+        uint64_t dispAgeNs = UINT64_MAX;
+        if (dispWait && t >= dispWait) absolutetime_to_nanoseconds(t - dispWait, &dispAgeNs);
         const bool lightActive = dispOn && sumBusy * 100 >= sumNs * 3;
-        const bool displayBound = false;
-        (void)displayTop;
+        const bool displayBound = displayTop && lightActive && dispAgeNs <= 250000000ull;
         // Configurable active floor (default level 3 = 348 MHz); DDR bandwidth is held by CpuFreqProbe mem_bcm during framing.
         const unsigned activeFloor = floor > activeMin ? floor : activeMin;
         uint64_t quiet = 0;
         if (!lightActive && !spanActive) absolutetime_to_nanoseconds(t - idleSince, &quiet);
         if (active || lightActive) idleSince = t;
-        if (boostAbs && &native_hid_input_events && native_hid_input_events[6] != touches) {
-            touches = native_hid_input_events[6];
+        if (boostAbs && touchCount() != touches) {
+            touches = touchCount();
             if (dispOn) {
                 if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
                 touchEnd = t + boostAbs;
@@ -2004,7 +2116,8 @@ void gpuDcvsThread(void *, wait_result_t) {
         const unsigned thermalCap = lastThermalCap;
         if (!dispOn) {touchEnd = 0; wakeEnd = 0;}   // fuxi: no touch/wake boosts with the panel off
         if (dispOn && active && idle) {
-            idle = false; wakeEnd = t + wakeAbs; native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
+            idle = false; __atomic_store_n(&gGpuDcvsIdle, 0u, __ATOMIC_RELEASE);
+            wakeEnd = t + wakeAbs; native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
         }
         sheng_gpu_dcvs_decision dec = sheng_gpu_dcvs_decide(
             kGpuMHz, kGpuTop, cur, floor, activeFloor, thermalCap, down, hold,
@@ -2017,7 +2130,10 @@ void gpuDcvsThread(void *, wait_result_t) {
         down = dec.down;
         const bool rested = dec.rested != 0;
         if (rested && !idle) native_gpu_dcvs_windows[6] = native_gpu_dcvs_windows[6] + 1;
-        if (rested) idle = true;
+        if (rested) {
+            idle = true;
+            __atomic_store_n(&gGpuDcvsIdle, 1u, __ATOMIC_RELEASE);
+        }
         if (want != cur) {
             const bool voted = gpuVote(want);
             const uint32_t slot = native_gpu_dcvs_log_count & 255;
@@ -2046,6 +2162,145 @@ void gpuDcvsThread(void *, wait_result_t) {
 void startGpuDcvs() {
     thread_t thread = nullptr;
     if (kernel_thread_start(gpuDcvsThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
+// Ported verbatim from Kerfand/UniXNU-fuxi edb3f54 (12-13 Claude): 5 s display/CPU/memory/GPU stat line.
+// fuxi stat probe (`fuxi-stat=0` turns it off): every 5 s one serial line with the CPU load over those 5 s (host_statistics
+// HOST_CPU_LOAD_INFO deltas: user / system / idle of all cores), the memory split (HOST_VM_INFO64, MiB) and the GPU busy share
+// and clock the frequency governor measures (native_gpu_dcvs[4] is its busy % over the last 10 s, [1] its level).
+extern "C" kern_return_t host_statistics(host_t, host_flavor_t, host_info_t, mach_msg_type_number_t *);
+extern "C" kern_return_t host_statistics64(host_t, host_flavor_t, host_info64_t, mach_msg_type_number_t *);
+extern "C" host_t host_self(void);
+extern "C" volatile uint32_t native_gpu_dcvs[15];
+extern "C" char native_cpufreq_row[120] __attribute__((weak));
+extern "C" void sheng_cpufreq_poll(void) __attribute__((weak));
+extern "C" volatile uint32_t native_legacy_direct[] __attribute__((weak));
+extern "C" volatile uint32_t native_legacy_frame_info[8] __attribute__((weak));
+extern "C" volatile uint32_t native_legacy_swapstat[] __attribute__((weak));
+extern "C" volatile uint64_t (*native_legacy_ring)[2] __attribute__((weak));
+extern "C" volatile uint32_t native_legacy_ring_cap __attribute__((weak));
+extern "C" volatile uint32_t native_legacy_ring_count __attribute__((weak));
+// 12-14 Claude: [fuxi-pipe] reads GopFramebuffer's swap lifecycle ring (event<<56 | slot+1<<48 | validated-not-retired<<40 | fences<<24 | tag)
+// to tell whether the compositor overlaps frames: at each validation (event 1) how many swaps were already validated and not retired, the
+// time from the last retire (event 6) to the next validation, and validation to retire per swap. Read only; prints every 5 s.
+struct FuxiPipeState {uint32_t seen; uint64_t lastRetire; uint32_t tag[8]; uint64_t at[8]; unsigned next;};
+static void fuxiPipeReport(FuxiPipeState &st) {
+    if (!&native_legacy_ring_cap || !&native_legacy_ring || !native_legacy_ring || !native_legacy_ring_cap) return;
+    const uint32_t cap = native_legacy_ring_cap, end = native_legacy_ring_count;
+    uint32_t from = st.seen;
+    if (end - from > cap) from = end - cap;
+    uint32_t vals = 0, out[4] = {}, gaps = 0, lat = 0, latMax = 0;
+    uint64_t gapSum = 0, latSum = 0;
+    for (uint32_t i = from; i != end; ++i) {
+        const uint64_t t = native_legacy_ring[i & (cap - 1)][0], w = native_legacy_ring[i & (cap - 1)][1];
+        const unsigned ev = unsigned(w >> 56), pending = unsigned((w >> 40) & 255);
+        const uint32_t tag = uint32_t(w & 0xffffff);
+        if (ev == 1) {
+            ++vals; ++out[pending >= 3 ? 3 : pending];
+            if (st.lastRetire && t > st.lastRetire && t - st.lastRetire < 1000000) {gapSum += t - st.lastRetire; ++gaps;}
+            st.tag[st.next & 7] = tag; st.at[st.next & 7] = t; ++st.next;
+        } else if (ev == 6) {
+            st.lastRetire = t;
+            for (unsigned k = 0; k < 8; ++k) if (st.tag[k] == tag && st.at[k] && t > st.at[k]) {
+                const uint64_t d = t - st.at[k]; if (d < 1000000) {latSum += d; ++lat; if (d > latMax) latMax = uint32_t(d);} st.at[k] = 0; break;
+            }
+        }
+    }
+    st.seen = end;
+    printf("[fuxi-pipe] val %u pending0 %u 1 %u 2 %u 3+ %u | retire->val avg %u us | val->retire avg %u us max %u\n",
+           vals, out[0], out[1], out[2], out[3], gaps ? uint32_t(gapSum / gaps) : 0, lat ? uint32_t(latSum / lat) : 0, latMax);
+}
+// native_legacy_anim (Kerfand r307 GopFramebuffer counter) does not exist in our upstream: the [fuxi-anim] line is left out.
+extern "C" uint64_t fuxi_vblank_irq_count(void) __attribute__((weak_import));
+extern "C" void fuxi_vblank_report(void) __attribute__((weak_import));
+extern "C" void fuxi_haptics_report(void) __attribute__((weak_import));
+extern "C" __attribute__((weak)) bool native_legacy_phase1_snapshot(uint64_t *out, unsigned count);
+// fuxi 12-16: Kerfand/UniXNU-fuxi's presentation lead (there set at run time by fuxi-ctl.py lead US): the frame info times reach the
+// render server this much early, so it starts the next frame earlier. plead=<us> fixes it; plead=9999 goes through 0, 1000, 2000
+// and 3000 us, 20 s each, so one run compares them. Default 0.
+extern "C" volatile uint32_t native_legacy_present_lead_us __attribute__((weak));
+extern "C" uint64_t fuxi_vsync_event_count(unsigned event);
+void fuxiStatThread(void *, wait_result_t) {
+    unsigned plead = 0, pleadWindow = 0;
+    PE_parse_boot_argn("plead", &plead, sizeof plead);
+    if (plead != 9999 && plead > 8000) plead = 0;   // up to one refresh period
+    if (plead != 9999 && &native_legacy_present_lead_us) native_legacy_present_lead_us = plead;
+    host_cpu_load_info_data_t prev = {};
+    mach_msg_type_number_t n = HOST_CPU_LOAD_INFO_COUNT;
+    host_statistics(host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&prev, &n);
+    uint32_t prevFlips = 0, pd[14] = {}, ps[16] = {};
+    FuxiPipeState pipe = {};
+    for (;;) {
+        IOSleep(5000);
+        // fuxi r237: display pipeline per 5 s: swaps validated / flips / latches, mean+max latch, GPU-fence waits (mean, >=8 ms),
+        // flips refused for a latch in flight, kicks refused for a swap in flight, copy-path swaps.
+        if (&native_legacy_direct[0] && &native_legacy_swapstat[0]) {
+            uint32_t d[14], s[16];
+            for (int k = 0; k < 14; ++k) d[k] = native_legacy_direct[k];
+            for (int k = 0; k < 16; ++k) s[k] = native_legacy_swapstat[k];
+            const uint32_t fl = d[0] - pd[0] ? d[0] - pd[0] : 1, fw = d[9] - pd[9] ? d[9] - pd[9] : 1;
+            printf("[fuxi-disp] swaps %u flips %u latches %u | latch avg %u us max %u | fence waits %u avg %u us >=8ms %u | "
+                   "refused latch %u inflight %u notready %u nohead %u | copy %u evict %u map %u\n",
+                   s[0] - ps[0], d[0] - pd[0], s[10] - ps[10], (d[5] - pd[5]) / fl, d[4], d[9] - pd[9], (d[10] - pd[10]) / fw,
+                   d[13] - pd[13], s[5] - ps[5], s[2] - ps[2], s[3] - ps[3], s[4] - ps[4], d[7] - pd[7], d[6] - pd[6], d[1] - pd[1]);
+            native_legacy_direct[4] = 0;
+            for (int k = 0; k < 14; ++k) pd[k] = d[k];
+            for (int k = 0; k < 16; ++k) ps[k] = s[k];
+            pd[4] = 0;
+        }
+        fuxiPipeReport(pipe);
+        // fuxi 12-15: GopFramebuffer's own confirmed-frame intervals (phase1-obs=1, off by default), per 5 s: frames in motion by how
+        // many refresh periods apart they latched; idle = no request for 50 ms (a still screen, or a stall that long).
+        if (native_legacy_phase1_snapshot) {
+            static uint64_t po[40];
+            uint64_t o[40] = {};
+            if (native_legacy_phase1_snapshot(o, 40)) {
+                const uint64_t n = o[10] - po[10], us = o[11] - po[11];
+                printf("[fuxi-frames] moving %llu frames, %llu fps | periods <=1 %llu 1.5 %llu 2 %llu 2.5 %llu 3 %llu 4 %llu >4 %llu | idle %llu | same content %llu\n",
+                       n, us ? n * 1000000 / us : 0, o[19] - po[19], o[20] - po[20], o[21] - po[21], o[22] - po[22], o[23] - po[23],
+                       o[24] - po[24], o[25] - po[25], o[17] - po[17], o[38] - po[38]);
+                for (int k = 0; k < 40; ++k) po[k] = o[k];
+            }
+        }
+        if (&native_legacy_frame_info[0]) {   // fuxi 12-16: frame info notifications (lfi=0: off)
+            const volatile uint32_t *fi = native_legacy_frame_info;
+            printf("[fuxi-frame-info] clients %u mask %x swaps %u sent %u err %x period %u ns over %u us restarts %u lead %u us | vsync timer arm %llu tick %llu stop %llu late %llu\n", fi[0], fi[1], fi[2], fi[3],
+                   fi[4], fi[5], fi[6], fi[7], &native_legacy_present_lead_us ? native_legacy_present_lead_us : 0,
+                   (unsigned long long)fuxi_vsync_event_count(0), (unsigned long long)fuxi_vsync_event_count(1),
+                   (unsigned long long)fuxi_vsync_event_count(2), (unsigned long long)fuxi_vsync_event_count(3));
+            // the line above reports the lead used in the 5 s that just ended; the next value starts here
+            if (plead == 9999 && &native_legacy_present_lead_us) native_legacy_present_lead_us = (++pleadWindow / 4 % 4) * 1000;
+        }
+        if (&fuxi_vblank_irq_count) printf("[fuxi-vblank] irqs %llu\n", (unsigned long long)fuxi_vblank_irq_count());   // 12-14: fvb=1 hardware VBlank
+        if (&fuxi_vblank_report) fuxi_vblank_report();
+        if (&fuxi_haptics_report) fuxi_haptics_report();
+        if (sheng_cpufreq_poll) sheng_cpufreq_poll();   // refresh native_cpufreq_row (nothing else calls it on fuxi)
+        const uint32_t flips = &native_legacy_direct[0] ? native_legacy_direct[0] : 0;
+        const uint32_t fps = (flips - prevFlips) / 5; prevFlips = flips;
+        host_cpu_load_info_data_t cur = {};
+        n = HOST_CPU_LOAD_INFO_COUNT;
+        if (host_statistics(host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&cur, &n) != KERN_SUCCESS) continue;
+        const uint64_t u = cur.cpu_ticks[CPU_STATE_USER] - prev.cpu_ticks[CPU_STATE_USER] + cur.cpu_ticks[CPU_STATE_NICE] - prev.cpu_ticks[CPU_STATE_NICE];
+        const uint64_t s = cur.cpu_ticks[CPU_STATE_SYSTEM] - prev.cpu_ticks[CPU_STATE_SYSTEM];
+        const uint64_t i = cur.cpu_ticks[CPU_STATE_IDLE] - prev.cpu_ticks[CPU_STATE_IDLE];
+        prev = cur;
+        const uint64_t all = u + s + i ? u + s + i : 1;
+        vm_statistics64_data_t vm = {};
+        mach_msg_type_number_t vn = HOST_VM_INFO64_COUNT;
+        host_statistics64(host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &vn);
+        const uint64_t pg = PAGE_SIZE, mib = 1024 * 1024;
+        const uint64_t freeM = (uint64_t)vm.free_count * pg / mib, actM = (uint64_t)vm.active_count * pg / mib,
+                       inactM = (uint64_t)vm.inactive_count * pg / mib, wireM = (uint64_t)vm.wire_count * pg / mib,
+                       compM = (uint64_t)vm.compressor_page_count * pg / mib, totM = max_mem / mib;
+        const unsigned lvl = native_gpu_dcvs[1] < 9 ? native_gpu_dcvs[1] : 0;
+        printf("[fuxi-stat] cpu %llu%% (usr %llu%% sys %llu%%) | mem used %lluM / %lluM (free %llu act %llu inact %llu wired %llu compr %llu) | gpu busy %u%% %u MHz (lvl %u) | fps %u | cpufreq %s\n",
+               (u + s) * 100 / all, u * 100 / all, s * 100 / all, totM - freeM, totM, freeM, actM, inactM, wireM, compM,
+               native_gpu_dcvs[0] ? native_gpu_dcvs[4] : 0, kGpuMHz[lvl], lvl, fps, &native_cpufreq_row[0] ? native_cpufreq_row : "-");
+    }
+}
+void startFuxiStat() {
+    if (!bootArg("fuxi-stat", 1)) return;
+    thread_t thread = nullptr;
+    if (kernel_thread_start(fuxiStatThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
 void heartbeat();
 volatile bool gHeartbeatThread;
@@ -2298,6 +2553,9 @@ void gmuPrerequisites(const gpb_result &r) {
         if (ShengGmuCommandDbInputs && ShengGmuBuildStartup) {
             gVoteInputs = {};
             gVoteInputs.chip_id = 0x43050a01;   // a6xx_catalog.c A740 chip_ids, the ID ShengGmuVotes is pinned to
+            // Kerfand edb3f54 (r309) turns ACD on: the OPPs carry qcom,opp-acd-level and 475 MHz and up hung without it. Here it is
+            // `gpu-acd=1` (default off) so one image compares both.
+            gVoteInputs.enable_acd = bootArg("gpu-acd", 0) ? 1u : 0u;
             parse = ShengGmuCommandDbInputs(gCmdDb, kCmdDbBytes, version, &gVoteInputs);
             if (parse == ShengGmuDbSuccess) build = ShengGmuBuildStartup(&gVoteInputs, &gStartup);
         } else parse = 8;
@@ -2388,6 +2646,25 @@ void probeThread(void *, wait_result_t) {
 
 extern "C" void fuxi_gpu_display_power(bool on) {
     __atomic_store_n(&gGpuDisplayPowered, on, __ATOMIC_RELEASE);
+    if (on) {
+        __atomic_fetch_add(&gGpuDcvsWakeSeq, 1u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gGpuDcvsWakeSeq);
+    }
+}
+
+extern "C" void fuxi_gpu_dcvs_wake(void) {
+    if (!__atomic_load_n(&gGpuDcvsWantInputWake, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_exchange_n(&gGpuDcvsWantInputWake, 0u, __ATOMIC_ACQ_REL)) {
+        __atomic_fetch_add(&gGpuDcvsWakeSeq, 1u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gGpuDcvsWakeSeq);
+    }
+}
+
+// GopFramebuffer f768618 calls this when a direct-scanout swap enters a GPU fence wait:
+// only wake the DCVS thread when the GPU is currently rested/idle so a first frame after pause
+// boosts immediately without truncating active 16 ms DCVS windows on every 120 Hz swap.
+extern "C" void sheng_gpu_note_display_wait(void) {
+    if (__atomic_load_n(&gGpuDcvsIdle, __ATOMIC_ACQUIRE)) fuxi_gpu_dcvs_wake();
 }
 
 extern "C" void sheng_gpu_power_probe(void) {

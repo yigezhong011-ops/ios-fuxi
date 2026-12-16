@@ -1,0 +1,61 @@
+diff --git a/drivers/Adreno740 b/drivers/Adreno740
+index a8a41de..ea0250b 160000
+--- a/drivers/Adreno740
++++ b/drivers/Adreno740
+@@ -1 +1 @@
+-Subproject commit a8a41de8c65c903887083ad7e02ef2b69ab8cbde
++Subproject commit ea0250b0b2e59c8a26e0d18fa5e6ed3638576a56
+diff --git a/drivers/AdrenoMetal b/drivers/AdrenoMetal
+index bfb49d4..0ba1b09 160000
+--- a/drivers/AdrenoMetal
++++ b/drivers/AdrenoMetal
+@@ -1 +1 @@
+-Subproject commit bfb49d4e7230e03898a51dea0d51c2ba79e69645
++Subproject commit 0ba1b0986ad4cb3ddba567b413ed7eadf2e35d8d
+diff --git a/drivers/ArmCpu b/drivers/ArmCpu
+index 7620b65..34af64e 160000
+--- a/drivers/ArmCpu
++++ b/drivers/ArmCpu
+@@ -1 +1 @@
+-Subproject commit 7620b6517dd101e13467d1bf7eb27602ea6b2d2a
++Subproject commit 34af64e37b96252d40d6d02ee517b437ce835a5c
+diff --git a/drivers/GopFramebuffer b/drivers/GopFramebuffer
+index 2bb3503..3ffe581 160000
+--- a/drivers/GopFramebuffer
++++ b/drivers/GopFramebuffer
+@@ -1 +1 @@
+-Subproject commit 2bb3503f0d6206a14011abe5104448e82700f19d
++Subproject commit 3ffe581503492814592cd5372e430bc617ad6cfd
+diff --git a/drivers/RamBlock b/drivers/RamBlock
+index 00a6e5d..e073e06 160000
+--- a/drivers/RamBlock
++++ b/drivers/RamBlock
+@@ -1 +1 @@
+-Subproject commit 00a6e5dd6bb1709e817e13daec7986308cfb6d0f
++Subproject commit e073e0609c52d11b3e5980c9dc606ab11c2841c0
+diff --git a/scripts/build-xnu-4k-baseline.sh b/scripts/build-xnu-4k-baseline.sh
+index 394299b..f07bde9 100755
+--- a/scripts/build-xnu-4k-baseline.sh
++++ b/scripts/build-xnu-4k-baseline.sh
+@@ -839,7 +839,7 @@ make -C .cache/xnu-work "${XNU_BUILD_TARGET:-build}" SDKROOT="${XNU_SDKROOT:-iph
+   DEPLOYMENT_TARGET_FLAGS="-miphoneos-version-min=$IOS_VERSION $XNU_TARGET_DEFINE" \
+   DEPLOYMENT_LINKER_FLAGS="-Wl,-ios_version_min,$IOS_VERSION" \
+   RC_DARWIN_KERNEL_VERSION="$XNU_DARWIN" RC_ProjectSourceVersion="$XNU_VERSION" \
+-  BUILD_LTO=0 BOUND_CHECKS=0 BUILD_WERROR="${XNU_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-4}" \
++  BUILD_LTO=0 BOUND_CHECKS=0 ${XNU_UBSAN_MINIMAL_RUNTIME:+UBSAN_MINIMAL_RUNTIME="$XNU_UBSAN_MINIMAL_RUNTIME"} BUILD_WERROR="${XNU_BUILD_WERROR:-0}" MAKEJOBS=-j"${JOBS:-4}" \
+   CFLAGS_EXTRA="$EXTRA_CFLAGS" "${EXTRA_MAKE_ARGS[@]}" ${XNU_HOST_MAKE_ARGS[@]+"${XNU_HOST_MAKE_ARGS[@]}"} \
+   OBJROOT="$ROOT/build/xnu/ios-obj" SYMROOT="$ROOT/build/xnu/ios-sym" DSTROOT="$ROOT/build/xnu/ios-dst"
+ if [ "${XNU_SOURCE_CORECRYPTO14:-0}" = 1 ] && [ "$CRYPTO_BOOTSTRAP_MODE" = source ]; then
+diff --git a/scripts/unixnu/devicetree.py b/scripts/unixnu/devicetree.py
+index 398af9b..44ba81d 100644
+--- a/scripts/unixnu/devicetree.py
++++ b/scripts/unixnu/devicetree.py
+@@ -412,7 +412,7 @@ def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon
+     children.append(node('arm-io', [('device_type', b'arm-io\0'), ('#address-cells', struct.pack('<I', 2)),
+                          ('#size-cells', struct.pack('<I', 2)), ('ranges', struct.pack('<QQQ', 0, base, size))],
+                          [node(name, hardware_properties(entry, handles, base)) for name, entry in zip(names, hardware)]))
+-    for name in ('defaults', 'options', 'product', 'buttons'):
++    for name in ('defaults', 'options', 'product', 'buttons', 'baseband'):
+         if name in platform or name in ('defaults', 'options', 'product'):
+             children.append(platform_node(name, platform.get(name, {})))
+     # A configured root 'compatible' goes before the hardware DTS's own entries: an OS identity's board name comes first (the OS

@@ -31,6 +31,7 @@
 #include "fuxi_rmtfs.h"
 #include "fuxi_tftp.h"
 #include "fuxi_ipa.h"
+#include "fuxi_ipa_data.h"
 #include "coachz_ipa_qmi.h"
 
 #include "ModemGlink.h"
@@ -75,6 +76,7 @@
 #define FUXI_IPA_HOST_VERSION  1u
 #define FUXI_IPA_HOST_INSTANCE 1u
 #define FUXI_IPA_HOST_PORT     0x4005u
+#define FUXI_IPA_CLIENT_PORT   0x4006u
 
 /* How many milliseconds pass between the wildcard service lookups. A service the modem registers later is only
    found by asking again, because the name service does not announce what appears later. */
@@ -230,6 +232,11 @@ typedef struct {
     /* The IPA's host service: announced like the other three, and what the modem has asked of it. */
     uint8_t ipa_host_announced;
     uint32_t ipa_host_announces, ipa_host_hello_at, ipa_host_requests, ipa_host_answered;
+    /* SM8550 IPA QMI 0x21/0x22 handshake state (gated on fuxi-ipa-hs=1). */
+    struct ci_handshake ipa_hs;
+    uint8_t ipa_modem_seen, ipa_init_sent, ipa_hs_inited;
+    uint32_t ipa_modem_node, ipa_modem_port, ipa_peer_node, ipa_peer_port;
+    uint16_t ipa_txn;
     /* The board's adapter: it opens the modem's files and reads them out. */
     struct fuxi_tftp_ops tftp_ops;
     void *tftp_context;
@@ -289,9 +296,38 @@ static int fuxi_qrtr_send(void *context, uint32_t src_port, uint32_t dst_node, u
 }
 
 /* The QRTR layer's service hook: the modem announced a service on a port. */
+static int fuxi_ipa_hs_wanted(void)
+{
+    static int wanted = -1;
+    if (wanted < 0) {
+        extern int PE_parse_boot_argn(const char *, void *, int);
+        unsigned value = 0;
+        wanted = PE_parse_boot_argn("fuxi-ipa-hs", &value, sizeof value) ? (value != 0) : 0;
+    }
+    return wanted;
+}
+
+static void fuxi_ipa_try_complete(fuxi_modem_link *link)
+{
+    if (!fuxi_ipa_hs_wanted() || !link->ipa_peer_port) return;
+    if (!link->ipa_hs.indication_requested || !link->ipa_hs.modem_ready || link->ipa_hs.indication_sent) return;
+    uint8_t ind[32];
+    const size_t n = ci_init_complete_ind(ind, sizeof ind, ++link->ipa_txn);
+    if (n && !qrtr_send_data(&link->qrtr, FUXI_IPA_HOST_PORT, link->ipa_peer_node, link->ipa_peer_port, ind, (uint32_t)n)) {
+        ci_indication_sent(&link->ipa_hs);
+        printf("FUXI_MODEM: the ipa handshake sent 0x0022 (INIT_COMPLETE) to %u:%u\n",
+               link->ipa_peer_node, link->ipa_peer_port);
+    }
+}
+
 static void fuxi_qrtr_new_server(void *context, uint32_t service, uint32_t instance, uint32_t node, uint32_t port)
 {
-    (void)context;
+    fuxi_modem_link *link = (fuxi_modem_link *)context;
+    if (link && ci_is_modem_service(service, instance)) {
+        link->ipa_modem_seen = 1;
+        link->ipa_modem_node = node;
+        link->ipa_modem_port = port;
+    }
     extern void coachz_baseband_new_server(uint32_t service, uint32_t version_instance, uint32_t node, uint32_t port);
     coachz_baseband_new_server(service, instance, node, port);
 }
@@ -302,6 +338,21 @@ static void fuxi_qrtr_new_server(void *context, uint32_t service, uint32_t insta
  *
    The match is upstream's: a lookup whose service is zero matches any service, and a lookup whose instance is
    zero matches any instance (Linux net/qrtr/ns.c, server_match). */
+/* 12-11: fuxi-ipa-host=0 leaves the IPA's host service out (no announcement, no lookup answer). The modem died 15-45 s
+   after it attached to LTE in most CommCenter runs, with only the SFR Init text in SMEM 421 (a watchdog), and this side
+   announces 0x31 and answers its 0x20/0x35 while the IPA itself is never set up (no 0x21 init request). */
+static int fuxi_ipa_host_wanted(void)
+{
+    static int wanted = -1;
+    if (wanted < 0) {
+        extern int PE_parse_boot_argn(const char *, void *, int);
+        uint32_t value = 1;
+        wanted = PE_parse_boot_argn("fuxi-ipa-host", &value, sizeof value) ? (value != 0) : 1;
+        if (!wanted) printf("FUXI_MODEM: the ipa host service is left out (fuxi-ipa-host=0)\n");
+    }
+    return wanted;
+}
+
 static void fuxi_qrtr_lookup(void *context, uint32_t service, uint32_t version_instance, uint32_t node)
 {
     fuxi_modem_link *link = context;
@@ -324,6 +375,7 @@ static void fuxi_qrtr_lookup(void *context, uint32_t service, uint32_t version_i
         if (service && service != ours[i].service) continue;
         if (wanted_instance && wanted_instance != ours[i].instance) continue;
         if (wanted_version && wanted_version != ours[i].version) continue;
+        if (ours[i].service == FUXI_IPA_HOST_SERVICE && !fuxi_ipa_host_wanted()) continue;
         qrtr_send_new_server(&link->qrtr, node, ours[i].service, ours[i].version, ours[i].instance, ours[i].port);
         printf("FUXI_MODEM: the lookup was answered: service 0x%02x version %u instance %u, on port %u, to node %u\n",
                ours[i].service, ours[i].version, ours[i].instance, ours[i].port, node);
@@ -387,6 +439,32 @@ static void fuxi_qrtr_data(void *context, uint32_t dst_port, uint32_t src_node, 
             if (n && !qrtr_send_data(&link->qrtr, FUXI_IPA_HOST_PORT, src_node, src_port, answer, (uint32_t)n)) {
                 link->ipa_host_answered++;
                 printf("FUXI_MODEM: the ipa host answered 0x%04x with a success result\n", message);
+                if (fuxi_ipa_hs_wanted()) {
+                    if (!link->ipa_hs_inited) { ci_setup(&link->ipa_hs); link->ipa_hs_inited = 1; }
+                    link->ipa_peer_node = src_node;
+                    link->ipa_peer_port = src_port;
+                    if (message == CI_INDICATION_REGISTER) ci_on_indication_register_answered(&link->ipa_hs);
+                    else if (message == CI_DRIVER_INIT_COMPLETE) {
+                        ci_on_driver_init_complete_answered(&link->ipa_hs);
+                        fuxi_ipa_data_start();   /* data4: mainline ipa_modem_start runs after 0x35 */
+                    }
+                    fuxi_ipa_try_complete(link);
+                }
+            }
+        }
+        return;
+    }
+    if (dst_port == FUXI_IPA_CLIENT_PORT) {
+        struct ci_msg qmi;
+        struct ci_init_driver_rsp rsp;
+        if (length >= 7u && ci_parse((const uint8_t *)body, length, &qmi) && ci_init_driver_rsp_parse(&qmi, &rsp)) {
+            printf("FUXI_MODEM: the ipa 0x0021 answer ok=%d err=0x%x ctrl=%d/%u def=%d/%u pend=%d/%u\n",
+                   rsp.ok, rsp.error, rsp.has_ctrl, rsp.ctrl_end_pt, rsp.has_default, rsp.default_end_pt,
+                   rsp.has_pending, rsp.pending);
+            if (rsp.ok) {
+                if (!link->ipa_hs_inited) { ci_setup(&link->ipa_hs); link->ipa_hs_inited = 1; }
+                ci_on_init_driver_success(&link->ipa_hs);
+                fuxi_ipa_try_complete(link);
             }
         }
         return;
@@ -777,6 +855,8 @@ static int fuxi_announce_ipa_host(fuxi_modem_link *link, uint32_t node)
     return 0;
 }
 
+static void (*fuxi_data_receiver)(uint32_t mux, const uint8_t *ip, uint32_t length, uint32_t ip_version);
+
 void fuxi_modem_poll(void)
 {
     fuxi_modem_link *link = &fuxi_link;
@@ -785,6 +865,7 @@ void fuxi_modem_poll(void)
     /* The IPA's windows, mapped once the link is up: the addresses are the device tree's, and mapping them is the
        step that has to come before the handshake's INIT_DRIVER can carry anything real. */
     if (link->ready && !link->ipa.mapped) fuxi_ipa_map(&link->ipa);
+    if (fuxi_ipa_dp.ready) fuxi_ipa_data_poll(fuxi_data_receiver);
     /* The packet the link could not take when it had no room for it. */
     if (link->tx_hold_valid && link->channel) {
         /* Offered ten times a second and not on every poll: the poll runs on the order of hundreds of thousands of
@@ -864,11 +945,22 @@ tx_hold_done:;
         }
     }
     /* The IPA's host service, announced the same way: the modem learns of it only from the announcement. */
-    if (link->ready && link->qrtr.remote_node_known) {
+    if (link->ready && link->qrtr.remote_node_known && fuxi_ipa_host_wanted()) {
         if (!link->ipa_host_announced) {
             if (fuxi_announce_ipa_host(link, link->qrtr.remote_node) == 0) link->ipa_host_announced = 1;
         } else if (link->qrtr.hellos > link->ipa_host_hello_at) {
             fuxi_announce_ipa_host(link, link->qrtr.remote_node);
+        }
+        if (fuxi_ipa_hs_wanted() && link->ipa_modem_seen && !link->ipa_init_sent) {
+            if (!link->ipa_hs_inited) { ci_setup(&link->ipa_hs); link->ipa_hs_inited = 1; }
+            fuxi_ipa_data_setup();   /* data4: endpoints + GSI allocate before 0x21, as mainline gsi_setup/ipa_endpoint_setup */
+            uint8_t req[224];
+            const size_t n = ci_init_driver_req_v55(req, sizeof req, ++link->ipa_txn, 0u, 0);
+            if (n && !qrtr_send_data(&link->qrtr, FUXI_IPA_CLIENT_PORT, link->ipa_modem_node, link->ipa_modem_port, req, (uint32_t)n)) {
+                link->ipa_init_sent = 1;
+                printf("FUXI_MODEM: the ipa handshake sent 0x0021 (INIT_MODEM_DRIVER v5.5, %zu B) to %u:%u\n",
+                       n, link->ipa_modem_node, link->ipa_modem_port);
+            }
         }
     }
     /* The bridge is published once the channel is up. It has to be published after, not before: the bridge's clients
@@ -1285,14 +1377,13 @@ void fuxi_modem_report(unsigned second)
            link->tftp.writes, link->tftp.missing, link->tftp.sends_failed);
     printf("FUXI modem: %u s: the ipa host was announced %u times and asked %u\n", second,
            link->ipa_host_announces, link->ipa_host_requests);
+    fuxi_ipa_data_report(second);
     if (link->last_error[0]) printf("FUXI modem: last error: %s\n", link->last_error);
 }
 
 /* The data path. The bridge's PDP layer hands packets here; the fuxi's has no IPA behind it yet, so nothing goes
    out and every attempt says so rather than dropping the packet silently. The control plane (SIM status, signal
    information) does not use this path: it rides the QRTR control channel, which is up. */
-static void (*fuxi_data_receiver)(uint32_t mux, const uint8_t *ip, uint32_t length, uint32_t ip_version);
-
 void coachz_modem_data_receiver(void (*receiver)(uint32_t mux, const uint8_t *ip, uint32_t length, uint32_t ip_version))
 {
     fuxi_data_receiver = receiver;
@@ -1300,6 +1391,7 @@ void coachz_modem_data_receiver(void (*receiver)(uint32_t mux, const uint8_t *ip
 
 int coachz_modem_data_send(uint32_t mux, const uint8_t *ip, uint32_t length)
 {
+    if (fuxi_ipa_dp.ready) return fuxi_ipa_data_send(mux, ip, length);
     (void)mux; (void)ip; (void)length;
     return ENETDOWN;
 }

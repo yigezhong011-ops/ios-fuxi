@@ -1,0 +1,46 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index a9dc6e6..71559c7 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -6569,15 +6569,23 @@ private:
+                                 if (nir_def *va = materialize_buffer_va(p)) {
+                                     return nir_ieq_imm(&b_, va, 0);
+                                 }
+-                                return nullptr;
++                                // Descriptor-bound non-VA buffer pointers (e.g. constant/device arg buffers)
++                                // cannot materialize a 64-bit VA; treat as non-null unless marked null/dead.
++                                return nir_imm_bool(&b_, p.is_null_or_dead_const);
+                             }
+                             case PtrKind::LocalAlloca:
+                             case PtrKind::ConstGlobalData:
+                             case PtrKind::FuncConstGlobal:
+                             case PtrKind::FunctionRef:
+                             case PtrKind::InlineSampler:
++                            case PtrKind::Sampler:
+                             case PtrKind::ThreadgroupBuffer:
++                            case PtrKind::VisibleFuncTable:
++                            case PtrKind::VisibleFuncPtr:
++                            case PtrKind::BufferArray:
+                                 return nir_imm_false(&b_);
++                            case PtrKind::PredicatedOff:
++                                return nir_imm_true(&b_);
+                             case PtrKind::Selected: {
+                                 if (!p.sel_cond || !p.sel_true || !p.sel_false) return nullptr;
+                                 nir_def *tn = self(self, *p.sel_true);
+@@ -6645,7 +6653,15 @@ private:
+                                        (a.kind == PtrKind::ConstGlobalData && b.kind == PtrKind::ConstGlobalData &&
+                                         a.metal_index != b.metal_index) ||
+                                        (a.kind == PtrKind::LocalAlloca && b.kind != PtrKind::LocalAlloca) ||
+-                                       (b.kind == PtrKind::LocalAlloca && a.kind != PtrKind::LocalAlloca)) {
++                                       (b.kind == PtrKind::LocalAlloca && a.kind != PtrKind::LocalAlloca) ||
++                                       (a.kind != b.kind &&
++                                        a.kind != PtrKind::GlobalAddr && b.kind != PtrKind::GlobalAddr)) {
++                                // Distinct Metal address spaces / storage kinds cannot alias.
++                                base_eq = nir_imm_false(&b_);
++                            } else if (a.kind == b.kind && a.metal_index != b.metal_index &&
++                                       (a.kind == PtrKind::Texture || a.kind == PtrKind::Sampler ||
++                                        a.kind == PtrKind::InlineSampler || a.kind == PtrKind::ThreadgroupBuffer ||
++                                        a.kind == PtrKind::DeviceBuffer || a.kind == PtrKind::ConstantBuffer)) {
+                                 base_eq = nir_imm_false(&b_);
+                             }
+                             if (!base_eq) return nullptr;

@@ -1,0 +1,32 @@
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index 2282eec..4932249 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -1417,11 +1417,24 @@ NmAirStatus nm_air_compile_cached(NmAirCompiler *compiler,
+ 
+     NmAirCacheKey key{};
+     bool have_key = false;
+-    if (can_use_cache) {
++    const char *seed_pack = std::getenv("NATIVE_METAL_SEED_PACK");
++    if (!seed_pack || !seed_pack[0]) seed_pack = "/usr/lib/nm-seed-cache/air-v3.nmpack";
++    const char *seed_dir = std::getenv("NATIVE_METAL_SEED_CACHE_DIR");
++    if (!seed_dir || !seed_dir[0]) seed_dir = "/usr/lib/nm-seed-cache/air-v3";
++
++    if (req->missing_linked_function_count == 0 && (can_use_cache || !want_debug_text)) {
+         if (nm_air_cache_compute_key(eff_chip, req, &key) == NM_AIR_OK) {
+-            have_key = true;
++            have_key = can_use_cache;
+             if (!want_debug_text) {
+-                if (nm_air_cache_load(cache_dir, eff_chip, &key, out_shader) == NM_AIR_CACHE_HIT) {
++                if (can_use_cache &&
++                    nm_air_cache_load(cache_dir, eff_chip, &key, out_shader) == NM_AIR_CACHE_HIT) {
++                    if (out_cache_hit) *out_cache_hit = 1;
++                    return NM_AIR_OK;
++                }
++                // Read-only seed cache fallback (bundled in gpuaddon under /usr/lib, readable by all sandboxes):
++                // avoids first-boot cold-compile stalls after a driver update without touching writable cache_dir.
++                if (nm_air_cache_load_pack(seed_pack, eff_chip, &key, out_shader) == NM_AIR_CACHE_HIT ||
++                    nm_air_cache_load(seed_dir, eff_chip, &key, out_shader) == NM_AIR_CACHE_HIT) {
+                     if (out_cache_hit) *out_cache_hit = 1;
+                     return NM_AIR_OK;
+                 }

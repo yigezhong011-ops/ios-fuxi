@@ -1,0 +1,72 @@
+From 15aa2f7eb38fd037650b8cb6898c70ca431377da Mon Sep 17 00:00:00 2001
+From: root <root@LAPTOP-3G74F2B6.localdomain>
+Date: Tue, 8 Dec 2026 22:21:13 +0900
+Subject: [PATCH] adsp-stop=<stage> to bisect the no-modem t=55 s stall; stall
+ panic title carries ADSP stage/IPCC/RSC, no printf in the ISR
+
+---
+ package/AdspProbe.cpp  | 12 +++++++++++-
+ package/FuxiHwdt.inc.c | 10 ++++++----
+ 2 files changed, 17 insertions(+), 5 deletions(-)
+
+diff --git a/package/AdspProbe.cpp b/package/AdspProbe.cpp
+index 97b17b0..068a1c8 100644
+--- a/package/AdspProbe.cpp
++++ b/package/AdspProbe.cpp
+@@ -74,7 +74,16 @@ void unmap(Window &w) {if (w.map) w.map->release(); w = {};}
+ uint32_t rd(const Window &w, uint64_t at) {return *reinterpret_cast<volatile uint32_t *>(w.va + at);}
+ void wr(const Window &w, uint64_t at, uint32_t value) {*reinterpret_cast<volatile uint32_t *>(w.va + at) = value; __asm__ volatile("dsb sy" ::: "memory");}
+ void fail(int step, int error) {native_adsp_stats[1] = error; native_adsp_stats[0] = -step;}
+-void stage(int value) {native_adsp_stats[0] = value;}
++// claude 12-08: adsp-stop=<stage> parks the ADSP thread for good once it reaches that stage (Stage above), so the t=55 s whole-phone
++// stall of a no-modem boot can be bisected one step at a time; the hardware watchdog and fuxi-auto-fb still end the boot in fastboot.
++unsigned gStopAt;
++void stage(int value) {
++    native_adsp_stats[0] = value;
++    if (gStopAt && value >= (int)gStopAt) {
++        printf("[fuxi-adsp] adsp-stop=%u: parked at stage %d\n", gStopAt, value);
++        for (;;) IOSleep(3600000);
++    }
++}
+ void note(const char *prefix, const char *text) {
+     size_t at = 0;
+     for (; prefix[at] && at < sizeof native_adsp_text - 1; ++at) native_adsp_text[at] = prefix[at];
+@@ -715,6 +724,7 @@ void adspThread(void *, wait_result_t) {
+     if (!PE_parse_boot_argn("adsp", &mode, sizeof mode)) mode = 2;   // fuxi round 33: load again (with thread names in fuxi-top)
+     // fuxi round 22: the load waits until touch is up (~45 s); in round 21 a stalled load left the touch controller unstarted
+     gAdspMode = mode;
++    (void)PE_parse_boot_argn("adsp-stop", &gStopAt, sizeof gStopAt);
+     if (mode >= 2) {note("probe: ", "waiting 60 s"); IOSleep(60000);}
+     if (!mapWindow(gSmemW, kSmem, kSmemSize) || !mapWindow(gMutex, kMutex, 0x1000) || !mapWindow(gIpcc, kIpcc, 0x1000) ||
+         !mapWindow(gAoss, kAoss, 0x1000) || !mapWindow(gRsc, kRscDrv, 0x10000)) {
+diff --git a/package/FuxiHwdt.inc.c b/package/FuxiHwdt.inc.c
+index cce53f6..0c9c065 100755
+--- a/package/FuxiHwdt.inc.c
++++ b/package/FuxiHwdt.inc.c
+@@ -98,6 +98,7 @@ static void fuxi_hwdt_beat_fn(thread_call_param_t a0, thread_call_param_t a1) {
+   clock_interval_to_deadline(1000, 1000 * 1000, &d);
+   (void)thread_call_enter_delayed(fuxi_hwdt_beat_call, d);
+ }
++extern volatile int32_t native_adsp_stats[] __attribute__((weak_import));
+ static void fuxi_hwdt_stall_report(void) {
+   uint32_t t[8] = {0}, g[8] = {0};
+   if (&armcpu_core_timer && &armcpu_core_sgi)
+@@ -113,10 +114,11 @@ static void fuxi_hwdt_stall_report(void) {
+   char pname[24] = {};
+   proc_selfname(pname, sizeof(pname));
+   int cpu = (&cpu_number) ? cpu_number() : -1;
+-  printf("\n!!! FUXI STALL %us beat %u pings %u cpu%d %s !!!\n", fuxi_hwdt_stall, (unsigned)fuxi_hwdt_beat,
+-         (unsigned)fuxi_hwdt_state[1], cpu, pname);
+-  panic("fuxi stall %us beat %u cpu%d %s t %u %u %u %u %u %u %u %u sgi %u %u %u %u %u %u %u %u lr %llx %llx %llx %llx %llx %llx",
+-        fuxi_hwdt_stall, (unsigned)fuxi_hwdt_beat, cpu, pname, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7],
++  int adsp_st = 0, adsp_irq = 0, adsp_rsc = 0;
++  if (&native_adsp_stats) {adsp_st = native_adsp_stats[0]; adsp_irq = native_adsp_stats[2]; adsp_rsc = native_adsp_stats[15];}
++  // claude 12-08: no printf here: a stalled CPU may hold the console lock and leave this ISR spinning; the panic title carries it all.
++  panic("fuxi stall %us beat %u cpu%d %s adsp st %d irq %d rsc %#x t %u %u %u %u %u %u %u %u sgi %u %u %u %u %u %u %u %u lr %llx %llx %llx %llx %llx %llx",
++        fuxi_hwdt_stall, (unsigned)fuxi_hwdt_beat, cpu, pname, adsp_st, adsp_irq, adsp_rsc, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7],
+         g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], (unsigned long long)lr[0], (unsigned long long)lr[1],
+         (unsigned long long)lr[2], (unsigned long long)lr[3], (unsigned long long)lr[4], (unsigned long long)lr[5]);
+ }
+-- 
+2.53.0
+

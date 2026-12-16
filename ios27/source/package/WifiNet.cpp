@@ -210,9 +210,12 @@ void post_link(bool up) {
 #endif
 }
 
-void post_link_down(bool involuntary, int reason) {
+void post_link_down(bool involuntary, int reason, int32_t rssi_dbm) {
   post_link(false);
-  link_event ev{}; ev.down = 1; ev.involuntary = involuntary; ev.reason = static_cast<uint32_t>(reason);
+  const int32_t rssi = rssi_dbm < 0 ? rssi_dbm : -95;
+  link_event ev{}; ev.down = 1; ev.rssi = rssi; ev.noise = static_cast<uint16_t>(-95);
+  ev.snr = wifi_proto_snr_from_rssi(rssi, -95);
+  ev.involuntary = involuntary; ev.reason = static_cast<uint32_t>(reason);
   post_event(kEvLinkChanged, &ev, sizeof ev);
   post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, nullptr, 0);
 }
@@ -225,8 +228,9 @@ void post_association_result(bool modern, int32_t result) {
   } else post_event(kEvAssocDone, nullptr, 0);
 }
 void post_link_metrics(int32_t rssi_dbm) {
-  link_event ev{}; ev.rssi = rssi_dbm; ev.noise = static_cast<uint16_t>(-95);
-  ev.snr = wifi_proto_snr_from_rssi(rssi_dbm, -95);
+  const int32_t rssi = rssi_dbm < 0 ? rssi_dbm : -60;
+  link_event ev{}; ev.rssi = rssi; ev.noise = static_cast<uint16_t>(-95);
+  ev.snr = wifi_proto_snr_from_rssi(rssi, -95);
   post_event(kEvLinkChanged, &ev, sizeof ev);
 }
 void update_if_baudrate(bool connected, uint32_t txRate100kbps, uint32_t activePhy) {
@@ -257,7 +261,7 @@ void execute_actions(const WifiActions &act) {
     }
   }
   if (act.bits & WIFI_ACT_POST_IF_LINK_DOWN) post_link(false);
-  if (act.bits & WIFI_ACT_POST_LINK_DOWN) post_link_down(act.link_down_involuntary, act.link_down_reason);
+  if (act.bits & WIFI_ACT_POST_LINK_DOWN) post_link_down(act.link_down_involuntary, act.link_down_reason, act.link_down_rssi_dbm);
   if (act.bits & WIFI_ACT_POST_LINK_UP) {
     post_link(true);
     post_event(kEvSsidChanged, nullptr, 0);
@@ -356,7 +360,8 @@ void on_connect_done(int result) {
   state_lock();
   const enum WifiRadioState radio = gSm.radio;
   const enum WifiLinkState link = gSm.link;
-  wifi_sm_on_connect_done(&gSm, code, snapshot.state == NW_STA_UP, snapshot.signal_dbm, now, &act);
+  const int32_t effectiveRssi = snapshot.signal_dbm < 0 ? snapshot.signal_dbm : (foundBss && matchedBss && matchedBss->signal_dbm < 0 ? matchedBss->signal_dbm : -60);
+  wifi_sm_on_connect_done(&gSm, code, snapshot.state == NW_STA_UP, effectiveRssi, now, &act);
   if (act.bits & WIFI_ACT_POST_LINK_UP) {
     if (foundBss && matchedBss) {
       gConnectedBss = *matchedBss;
@@ -971,8 +976,17 @@ int exec_cmd(WifiCmd &c) {
         c.ssid_len && c.ssid_len <= 32 ? c.ssid : nullptr, c.ssid_len <= 32 ? c.ssid_len : 0,
         c.mhz_count ? c.mhz : nullptr, c.mhz_count);
     state_lock();
+    const bool wasOnAir = gSm.scan == WIFI_SCAN_ON_AIR;
     wifi_sm_scan_on_air_result(&gSm, result, merged, c.mhz_count ? c.mhz : nullptr, c.mhz_count, airNow);
     state_unlock();
+    if (result && !merged && wasOnAir) {
+      // round147: the firmware refused the scan (WMI scan start failure, mostly while joined). Without this wifid waited for a
+      // scan-done until the 22 s watchdog and Settings > Wi-Fi froze; answer from the cache instead.
+      WifiActions failAct{}; failAct.bits |= WIFI_ACT_POST_SCAN_DONE;
+      execute_actions(failAct);
+      static unsigned failShown;
+      if (failShown++ < 64) log(4, "wifi-net: on-air scan failed (%d): scan done posted from the cache (fresh=%d)", result, fresh_bss_count());
+    }
     if (result) {
       log(4, "wifi-net: scan rejected by module (%d, radio=%u sta=%u)", result, radio, raw.state);
       return ENETDOWN;
@@ -1256,7 +1270,13 @@ int apple80211(bool set, apple80211req &rq) {
   case kChannel: if (st.state < NW_STA_AUTH) return ENOENT; w[0] = 1; fill_channel(*reinterpret_cast<channel *>(out.raw + 4), st.freq_mhz); return copy_out(rq, w, 16);
   case kRssi: case kNoise: {   // {version, radios, unit (0: dBm), per chain[4], aggregate, extension per chain[4], its aggregate}
     if (type == kRssi && st.state != NW_STA_UP) return ENOENT;
-    const uint32_t v = static_cast<uint32_t>(type == kRssi ? static_cast<int32_t>(st.signal_dbm) : -95);
+    int32_t rssi = static_cast<int32_t>(st.signal_dbm);
+    if (type == kRssi && rssi >= 0) {
+      state_lock();
+      rssi = gSm.last_rssi_dbm < 0 ? gSm.last_rssi_dbm : -60;
+      state_unlock();
+    }
+    const uint32_t v = static_cast<uint32_t>(type == kRssi ? rssi : -95);
     w[0] = 1; w[1] = 1; w[2] = 0; for (int i = 3; i < 13; i++) w[i] = v; return copy_out(rq, w, 13 * 4); }
   case kRate: return answer_value(rq, st.state == NW_STA_UP ? st.tx_rate_100kbps / 10 : 0);
   case kTxPower: return answer_value(rq, 15);
@@ -1328,6 +1348,14 @@ int apple80211(bool set, apple80211req &rq) {
     return copy_out(rq, &out.res, sizeof out.res); }
   case kCurrentNetwork: {
     if (st.state < NW_STA_ASSOC) return ENOENT;
+    state_lock();
+    const int32_t savedRssi = gSm.last_rssi_dbm;
+    state_unlock();
+    auto resolveRssi = [&](int32_t bssRssi) -> int16_t {
+      if (st.signal_dbm < 0) return static_cast<int16_t>(st.signal_dbm);
+      if (bssRssi < 0) return static_cast<int16_t>(bssRssi);
+      return static_cast<int16_t>(savedRssi < 0 ? savedRssi : -60);
+    };
     nw_bss_info b; const int count = nw_wifi_bss_count();
     for (int i = 0; i < count; i++) if (!nw_wifi_bss_get(i, &b) && !memcmp(b.bssid, st.bssid, 6)) {
       const uint32_t detectedCaps = wifi_proto_detect_ie_phy_caps(b.ie, b.ie_len);
@@ -1337,8 +1365,9 @@ int apple80211(bool set, apple80211req &rq) {
       gConnectedApPhyCaps = detectedCaps;
       state_unlock();
       fill_result(out.res, b, rq.req_len);
-      out.res.rssi = st.signal_dbm;
-      out.res.snr = static_cast<int16_t>(wifi_proto_snr_from_rssi(st.signal_dbm, -95));
+      const int16_t curRssi = resolveRssi(b.signal_dbm);
+      out.res.rssi = curRssi;
+      out.res.snr = static_cast<int16_t>(wifi_proto_snr_from_rssi(curRssi, -95));
       return copy_out(rq, &out.res, sizeof out.res);
     }
     bool haveCached = false;
@@ -1351,15 +1380,17 @@ int apple80211(bool set, apple80211req &rq) {
     if (haveCached) {
       b.age_ms = 0;
       fill_result(out.res, b, rq.req_len);
-      out.res.rssi = st.signal_dbm;
-      out.res.snr = static_cast<int16_t>(wifi_proto_snr_from_rssi(st.signal_dbm, -95));
+      const int16_t curRssi = resolveRssi(b.signal_dbm);
+      out.res.rssi = curRssi;
+      out.res.snr = static_cast<int16_t>(wifi_proto_snr_from_rssi(curRssi, -95));
       return copy_out(rq, &out.res, sizeof out.res);
     }
     uint64_t nowNs = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
+    const int16_t curRssi = resolveRssi(0);
     wifi_proto_synthesize_current_network(&out.res, reinterpret_cast<const uint8_t *>(st.ssid),
                                           static_cast<uint8_t>(st.ssid_len <= 32 ? st.ssid_len : 32),
                                           reinterpret_cast<const uint8_t *>(st.bssid), st.freq_mhz,
-                                          st.signal_dbm, keyed, nowNs, rq.req_len);
+                                          curRssi, keyed, nowNs, rq.req_len);
     return copy_out(rq, &out.res, sizeof out.res); }
   default: return EOPNOTSUPP;
   }
@@ -1680,15 +1711,50 @@ void autoJoin(void *, wait_result_t) {
       memcpy(cmd.ssid, ssid, sl);
       cmd.has_key = hasPsk;
       cmd.user_initiated = false;
+      // 12-11 (Antigravity): the join kept auth 0/0, so kAuthType answered 0/0 to the wireless daemon for a WPA2 network.
+      cmd.auth_lower = 1;                  // APPLE80211_AUTHTYPE_OPEN
+      cmd.auth_upper = hasPsk ? 8u : 0u;   // APPLE80211_AUTHTYPE_WPA2_PSK
       if (hasPsk) { cmd.key_len = static_cast<uint32_t>(pl); memcpy(cmd.pass, psk, pl); }
       const int r = submit_cmd(cmd);
       memset(cmd.pass, 0, sizeof cmd.pass);
       log(6, "wifi-net: auto join requested: %d", r);
     } else {
+      state_lock();
+      const unsigned scanBefore = gSm.scan, radioBefore = gSm.radio, timeoutsBefore = gSm.scan_timeouts;
+      state_unlock();
+      if (scanBefore == WIFI_SCAN_ON_AIR) {
+        if (round < 20) log(6, "wifi-net: auto join round %u: scan already on-air (radio %u timeouts %u)", round, radioBefore, timeoutsBefore);
+        continue;
+      }
       WifiCmd cmd{};
       cmd.kind = kCmdScan;
       cmd.scan_op = kScanReq;
-      (void)submit_cmd(cmd);
+      if (sl > 0 && sl <= 32) {
+        cmd.ssid_len = static_cast<uint32_t>(sl);
+        memcpy(cmd.ssid, ssid, sl);
+      }
+      // WifiScan.h: every-band (mhz_count=0) scan takes ~15.7 s on WCN7850, past the 12 s timeout,
+      // ending with 0 networks. Scan 2.4 GHz + UNII-1/3 (20 ch) first, then UNII-2 (16 ch) on odd rounds.
+      static const uint32_t kPrimaryMhz[] = {
+        2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462,
+        5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825,
+      };
+      static const uint32_t kSecondaryMhz[] = {
+        2467, 2472, 5260, 5280, 5300, 5320, 5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700,
+      };
+      const bool sec = (round & 1u) != 0;
+      const uint32_t *freqs = sec ? kSecondaryMhz : kPrimaryMhz;
+      const uint32_t nfreqs = static_cast<uint32_t>(sec ? (sizeof kSecondaryMhz / sizeof kSecondaryMhz[0])
+                                                        : (sizeof kPrimaryMhz / sizeof kPrimaryMhz[0]));
+      cmd.mhz_count = nfreqs;
+      memcpy(cmd.mhz, freqs, nfreqs * sizeof(uint32_t));
+      const int rc = submit_cmd(cmd);
+      // claude 12-13: every boot the 4 s scan ends at 16 s with 0 networks and no scan is logged again until ~28 s, so Wi-Fi
+      // joins only at ~41 s. Log what each round's scan request returned and the radio/scan state it saw.
+      state_lock();
+      const unsigned radioNow = gSm.radio, scanNow = gSm.scan, timeouts = gSm.scan_timeouts;
+      state_unlock();
+      if (round < 20) log(6, "wifi-net: auto join scan rc %d (radio %u scan %u timeouts %u)", rc, radioNow, scanNow, timeouts);
     }
   }
   memset(psk, 0, sizeof psk);

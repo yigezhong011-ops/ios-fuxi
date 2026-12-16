@@ -1,0 +1,61 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index a9dc6e6..2a23ad1 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -6569,15 +6569,23 @@ private:
+                                 if (nir_def *va = materialize_buffer_va(p)) {
+                                     return nir_ieq_imm(&b_, va, 0);
+                                 }
+-                                return nullptr;
++                                // Descriptor-bound non-VA buffer pointers (e.g. constant/device arg buffers)
++                                // cannot materialize a 64-bit VA; treat as non-null unless marked null/dead.
++                                return nir_imm_bool(&b_, p.is_null_or_dead_const);
+                             }
+                             case PtrKind::LocalAlloca:
+                             case PtrKind::ConstGlobalData:
+                             case PtrKind::FuncConstGlobal:
+                             case PtrKind::FunctionRef:
+                             case PtrKind::InlineSampler:
++                            case PtrKind::Sampler:
+                             case PtrKind::ThreadgroupBuffer:
++                            case PtrKind::VisibleFuncTable:
++                            case PtrKind::VisibleFuncPtr:
++                            case PtrKind::BufferArray:
+                                 return nir_imm_false(&b_);
++                            case PtrKind::PredicatedOff:
++                                return nir_imm_true(&b_);
+                             case PtrKind::Selected: {
+                                 if (!p.sel_cond || !p.sel_true || !p.sel_false) return nullptr;
+                                 nir_def *tn = self(self, *p.sel_true);
+@@ -6645,7 +6653,30 @@ private:
+                                        (a.kind == PtrKind::ConstGlobalData && b.kind == PtrKind::ConstGlobalData &&
+                                         a.metal_index != b.metal_index) ||
+                                        (a.kind == PtrKind::LocalAlloca && b.kind != PtrKind::LocalAlloca) ||
+-                                       (b.kind == PtrKind::LocalAlloca && a.kind != PtrKind::LocalAlloca)) {
++                                       (b.kind == PtrKind::LocalAlloca && a.kind != PtrKind::LocalAlloca) ||
++                                       (a.kind != b.kind &&
++                                        a.kind != PtrKind::GlobalAddr && b.kind != PtrKind::GlobalAddr &&
++                                        !((a.kind == PtrKind::DeviceBuffer && b.kind == PtrKind::ConstantBuffer) ||
++                                          (a.kind == PtrKind::ConstantBuffer && b.kind == PtrKind::DeviceBuffer)))) {
++                                // Distinct non-aliasing Metal address spaces / storage kinds.
++                                base_eq = nir_imm_false(&b_);
++                            } else if (a.kind == b.kind && a.metal_index != b.metal_index &&
++                                       (a.kind == PtrKind::Texture || a.kind == PtrKind::Sampler ||
++                                        a.kind == PtrKind::InlineSampler || a.kind == PtrKind::ThreadgroupBuffer)) {
++                                base_eq = nir_imm_false(&b_);
++                            } else if ((a.kind == PtrKind::DeviceBuffer || a.kind == PtrKind::ConstantBuffer) &&
++                                       (b.kind == PtrKind::DeviceBuffer || b.kind == PtrKind::ConstantBuffer) &&
++                                       !can_materialize_buffer_va(a) && !can_materialize_buffer_va(b)) {
++                                // Only fall back to false when NEITHER side can materialize a VA (different slots
++                                // may still alias the same MTLBuffer when VA is unavailable); log once for audit.
++                                static bool sLoggedNonVaBufCmp = false;
++                                if (!sLoggedNonVaBufCmp) {
++                                    sLoggedNonVaBufCmp = true;
++                                    std::fprintf(stderr,
++                                                 "[air-to-nir] cmp_ptrs_eq: non-VA buffer fallback false (a=%u:%u b=%u:%u)\n",
++                                                 static_cast<unsigned>(a.kind), a.metal_index,
++                                                 static_cast<unsigned>(b.kind), b.metal_index);
++                                }
+                                 base_eq = nir_imm_false(&b_);
+                             }
+                             if (!base_eq) return nullptr;
