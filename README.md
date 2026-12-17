@@ -2,7 +2,7 @@
 
 在小米 13（fuxi，骁龙 8 Gen 2 / SM8550）上运行苹果系统的移植记录。
 
-**当前状态**（2026-12-16）：用户决定**回退 iOS 17**（21H16，D73AP）。iOS 27 的全部成果已归档，随时可以接着做。
+**当前状态**（2026-12-17）：运行 **iOS 17.7**（21H16），正在做原生 Metal 驱动和基带，见 **[ios17/README.md](ios17/README.md)** 和 [12-17 总结](progress/2026-12-17/README.md)。iOS 27 的成果已归档，随时可以接着做。
 
 **iOS 27 路线**（12-05 至 12-16）：**iOS 27.0.1（24A446）**，机型身份 iPhone 17（V57AP / iPhone18,3），跟随上游 [Mrioosts/UniXNU-fuxi](https://github.com/Mrioosts/UniXNU-fuxi)。
 

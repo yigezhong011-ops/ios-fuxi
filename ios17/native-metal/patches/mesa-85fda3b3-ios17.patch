@@ -1,0 +1,115 @@
+diff --git a/src/compiler/nir/nir_opt_loop.c b/src/compiler/nir/nir_opt_loop.c
+index 04384aa..9f05713 100644
+--- a/src/compiler/nir/nir_opt_loop.c
++++ b/src/compiler/nir/nir_opt_loop.c
+@@ -298,16 +298,23 @@ opt_loop_last_block(nir_block *block, bool is_trivial_continue, bool is_trivial_
+    return progress;
+ }
+ 
++/* fuxi 12-17: the walk has no memo, so an ALU DAG with shared sources costs 2^depth steps. With the iOS 17 render server's shaders it
++ * never returned (backboardd at 89 % in here, black screen). The answer only enables an optimization, so give up after a budget. */
++#define CAN_CONSTANT_FOLD_BUDGET 2048
+ static bool
+-can_constant_fold(nir_scalar scalar, nir_block *loop_header)
++can_constant_fold_budget(nir_scalar scalar, nir_block *loop_header, unsigned *budget)
+ {
++   if (!*budget)
++      return false;
++   --*budget;
++
+    if (nir_scalar_is_const(scalar))
+       return true;
+ 
+    if (nir_scalar_is_alu(scalar)) {
+       for (unsigned i = 0; i < nir_op_infos[nir_scalar_alu_op(scalar)].num_inputs; i++) {
+          if (nir_op_infos[nir_scalar_alu_op(scalar)].input_sizes[i] > 1 ||
+-             !can_constant_fold(nir_scalar_chase_alu_src(scalar, i), loop_header))
++             !can_constant_fold_budget(nir_scalar_chase_alu_src(scalar, i), loop_header, budget))
+             return false;
+       }
+       return true;
+@@ -327,6 +334,13 @@ can_constant_fold(nir_scalar scalar, nir_block *loop_header)
+    return false;
+ }
+ 
++static bool
++can_constant_fold(nir_scalar scalar, nir_block *loop_header)
++{
++   unsigned budget = CAN_CONSTANT_FOLD_BUDGET;
++   return can_constant_fold_budget(scalar, loop_header, &budget);
++}
++
+ static bool
+ has_phi_with_constant_src(nir_block *block, nir_block *pred)
+ {
+diff --git a/src/freedreno/ir3/ir3_disk_cache.c b/src/freedreno/ir3/ir3_disk_cache.c
+index 3b732d3..8946939 100644
+--- a/src/freedreno/ir3/ir3_disk_cache.c
++++ b/src/freedreno/ir3/ir3_disk_cache.c
+@@ -37,7 +37,8 @@ ir3_disk_cache_init(struct ir3_compiler *compiler)
+    const struct build_id_note *note =
+       build_id_find_nhdr_for_addr(ir3_disk_cache_init);
+    unsigned build_id_len = build_id_length(note);
+-   assert(note && build_id_len == BUILD_ID_EXPECTED_HASH_LENGTH); /* sha1 */
++   /* Mach-O identifies a build with its 16-byte LC_UUID; ELF uses SHA-1. */
++   assert(note && build_id_len == (DETECT_OS_APPLE ? 16 : BUILD_ID_EXPECTED_HASH_LENGTH));
+ 
+    const uint8_t *id_sha1 = build_id_data(note);
+    assert(id_sha1);
+diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+index 6b8419b..cfe684a 100644
+--- a/src/freedreno/ir3/ir3_shader.c
++++ b/src/freedreno/ir3/ir3_shader.c
+@@ -352,17 +352,27 @@ create_roundtrip_variant(struct ir3_shader *shader, struct ir3_shader_variant *v
+    char *disasm_data = NULL;
+    size_t disasm_size = 0;
+    FILE *disasm_stream = open_memstream(&disasm_data, &disasm_size);
++   if (!disasm_stream)
++      goto fail;
+    ir3_shader_disasm(v, v->bin, disasm_stream);
+-   fflush(disasm_stream);
++   if (fclose(disasm_stream)) {
++      free(disasm_data);
++      goto fail;
++   }
+ 
+    struct ir3_kernel_info info;
+    memset(&info, 0, sizeof(info));
+    info.numwg = INVALID_REG;
+ 
+-   fseek(disasm_stream, 0, SEEK_SET);
+-   rt_v->ir = ir3_parse(rt_v, &info, disasm_stream);
++   /* open_memstream is a write stream; read the completed bytes separately. */
++   FILE *input = fmemopen(disasm_data, disasm_size, "r");
++   if (!input) {
++      free(disasm_data);
++      goto fail;
++   }
++   rt_v->ir = ir3_parse(rt_v, &info, input);
+ 
+-   fclose(disasm_stream);
++   fclose(input);
+    free(disasm_data);
+ 
+    if (!rt_v->ir) {
+diff --git a/src/util/cache_ops_aarch64.c b/src/util/cache_ops_aarch64.c
+index d56ab8a..2ab772b 100644
+--- a/src/util/cache_ops_aarch64.c
++++ b/src/util/cache_ops_aarch64.c
+@@ -29,9 +29,16 @@
+ static uint32_t
+ get_ctr_el0(void)
+ {
++#if defined(__APPLE__)
++   /* Darwin does not let EL0 read CTR_EL0 (the instruction raises SIGILL, which would take down whichever system process hosts the
++    * driver). The Adreno 740 hosts are Cortex cores with 64-byte data cache lines: CWG = DminLine = 4 (16 words). A line size that is
++    * too small only costs extra cache maintenance operations; one that is too large would skip lines. */
++   return (4u << 24) | (4u << 16);
++#else
+    uint32_t ctr_el0;
+    __asm("mrs\t%x0, ctr_el0" : "=r"(ctr_el0));
+    return ctr_el0;
++#endif
+ }
+ 
+ static uint32_t

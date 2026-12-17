@@ -1,0 +1,1491 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+index d41c42f..b6124d1 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -237,6 +237,8 @@ enum class AirArgKind : uint8_t {
+     RenderTargetInput,
+     ArgumentBuffer,
+     VisibleFunctionTable,
++    AmplificationId,
++    AmplificationCount,
+ };
+ 
+ enum class AirInterpMode : uint8_t {
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+index 49eb743..7701a8a 100644
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -176,6 +176,10 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+             arg.kind = AirArgKind::BaseVertex;
+         } else if (key == "air.base_instance") {
+             arg.kind = AirArgKind::BaseInstance;
++        } else if (key == "air.amplification_id") {
++            arg.kind = AirArgKind::AmplificationId;
++        } else if (key == "air.amplification_count") {
++            arg.kind = AirArgKind::AmplificationCount;
+         } else if (key == "air.position") {
+             arg.kind = AirArgKind::Position;
+         } else if (key == "air.vertex_input") {
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index a9dc6e6..4352b51 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1724,6 +1724,13 @@ private:
+             case AirArgKind::BaseInstance:
+                 av.ssa = cast_sysval_to_type(nir_load_base_instance(&b_), tid);
+                 break;
++            // One view per draw: the driver reports no vertex amplification beyond a count of 1.
++            case AirArgKind::AmplificationId:
++                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 0), tid);
++                break;
++            case AirArgKind::AmplificationCount:
++                av.ssa = cast_sysval_to_type(nir_imm_int(&b_, 1), tid);
++                break;
+             case AirArgKind::Position:
+                 av.ssa = cast_sysval_to_type(nir_load_frag_coord(&b_), tid);
+                 break;
+@@ -2264,6 +2271,20 @@ private:
+             if (c.opcode == 10u && c.type_id < cur_mod_->types.size() &&
+                 cur_mod_->types[c.type_id].kind == TypeKind::Pointer) {
+                 AirVal zv = make_zero_val(c.type_id);
++                // fuxi: the Metal 3.2+ compilers (metalfe-32023) write a constexpr sampler as a constant pointer: bit 63 is the mark, the
++                // low bits are the old @__air_sampler_state word, and a field at its default (no compare, lod 0..max) is left zero.
++                // Taken for a null pointer, every sample went through the unbound sampler slot 0 (Douyin's video was one flat colour).
++                if (cur_mod_->types[c.type_id].addr_space == 2u) {
++                    const AirConstant *ic = cur_mod_->lookup_constant(&fn, c.elems[0]);
++                    const uint64_t raw = ic && ic->kind == ValueKind::ConstInt ? ic->int_val : 0ull;
++                    if (raw >> 63) {
++                        uint64_t w = raw & ~(1ull << 63);
++                        if (((w >> 16) & 0xFull) == 0ull) w |= 8ull << 16;
++                        if (((w >> 40) & 0xFFFFull) == 0ull) w |= 0x7bffull << 40;
++                        PointerRef pr = inline_sampler_ptr(w, 0ull, "__air_sampler_state", zv.ptr.pointee_tid);
++                        if (pr.kind == PtrKind::InlineSampler) {zv.ptr = pr; zv.is_ptr = true; return zv;}
++                    }
++                }
+                 zv.ptr.is_null_or_dead_const = true;
+                 return zv;
+             }
+@@ -2292,6 +2313,60 @@ private:
+         return make_zero_val(c.type_id);
+     }
+ 
++    // One bindless slot [176..191] per distinct constexpr sampler state of the stage.
++    PointerRef inline_sampler_ptr(uint64_t raw0, uint64_t raw1, const std::string &name, uint32_t pointee) {
++        const std::pair<uint64_t, uint64_t> raw_key{raw0, raw1};
++        uint32_t slot = 0;
++        uint32_t stage_idx = 0;
++        if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
++            slot = rkit->second;
++            stage_idx = slot - 176u;
++        } else {
++            stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
++            if (stage_idx >= 16u) {
++                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
++                     "shader exceeds 16 distinct inline constexpr sampler slots (176..191)");
++                return PointerRef{};
++            }
++            slot = 176u + stage_idx;
++            inline_sampler_slot_by_raw_[raw_key] = slot;
++
++            NmAirInlineSamplerInfo si{};
++            si.desc_slot = slot;
++            si.desc_set = stage_desc_set();
++            si.address_s = static_cast<uint32_t>(raw0 & 0x7u);
++            si.address_t = static_cast<uint32_t>((raw0 >> 3) & 0x7u);
++            si.address_r = static_cast<uint32_t>((raw0 >> 6) & 0x7u);
++            si.mag_filter = static_cast<uint32_t>((raw0 >> 9) & 0x3u);
++            si.min_filter = static_cast<uint32_t>((raw0 >> 11) & 0x3u);
++            si.mip_filter = static_cast<uint32_t>((raw0 >> 13) & 0x3u);
++            si.unnormalized_coords = static_cast<uint32_t>((raw0 >> 15) & 0x1u);
++            si.compare_func = static_cast<uint32_t>((raw0 >> 16) & 0xFu);
++            si.max_anisotropy = static_cast<uint32_t>(((raw0 >> 20) & 0xFu) + 1u);
++            si.lod_min = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
++            si.lod_max = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
++            si.border_color = static_cast<uint32_t>((raw0 >> 56) & 0x3u);
++            si.raw_state[0] = raw0;
++            si.raw_state[1] = raw1;
++            std::snprintf(si.global_name, sizeof(si.global_name), "%s", name.c_str());
++            meta_.inline_samplers.push_back(si);
++
++            AirArgMeta fake_arg{};
++            fake_arg.location_index = stage_idx;
++            fake_arg.address_space = 2;
++            fake_arg.arg_name = name;
++            record_binding(NM_AIR_BIND_INLINE_SAMPLER, fake_arg, slot);
++        }
++
++        PointerRef pr;
++        pr.kind = PtrKind::InlineSampler;
++        pr.metal_index = stage_idx;
++        pr.desc_slot = slot;
++        pr.pointee_tid = pointee;
++        pr.byte_offset = nir_imm_int(&b_, 0);
++        return pr;
++    }
++
+     PointerRef materialize_global_ptr(uint32_t val_id, const AirGlobalVar &gv) {
+         auto fc_it = cur_mod_->global_to_fc_index.find(val_id);
+         if (fc_it != cur_mod_->global_to_fc_index.end()) {
+@@ -2326,56 +2401,8 @@ private:
+                     raw1 = static_cast<uint64_t>(words[2]) | (static_cast<uint64_t>(words[3]) << 32);
+                 }
+             }
+-            const std::pair<uint64_t, uint64_t> raw_key{raw0, raw1};
+-            uint32_t slot = 0;
+-            uint32_t stage_idx = 0;
+-            if (auto rkit = inline_sampler_slot_by_raw_.find(raw_key); rkit != inline_sampler_slot_by_raw_.end()) {
+-                slot = rkit->second;
+-                stage_idx = slot - 176u;
+-            } else {
+-                stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
+-                if (stage_idx >= 16u) {
+-                    fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+-                         "shader exceeds 16 distinct inline constexpr sampler slots (176..191)");
+-                    return PointerRef{};
+-                }
+-                slot = 176u + stage_idx;
+-                inline_sampler_slot_by_raw_[raw_key] = slot;
+-
+-                NmAirInlineSamplerInfo si{};
+-                si.desc_slot = slot;
+-                si.desc_set = stage_desc_set();
+-                si.address_s = static_cast<uint32_t>(raw0 & 0x7u);
+-                si.address_t = static_cast<uint32_t>((raw0 >> 3) & 0x7u);
+-                si.address_r = static_cast<uint32_t>((raw0 >> 6) & 0x7u);
+-                si.mag_filter = static_cast<uint32_t>((raw0 >> 9) & 0x3u);
+-                si.min_filter = static_cast<uint32_t>((raw0 >> 11) & 0x3u);
+-                si.mip_filter = static_cast<uint32_t>((raw0 >> 13) & 0x3u);
+-                si.unnormalized_coords = static_cast<uint32_t>((raw0 >> 15) & 0x1u);
+-                si.compare_func = static_cast<uint32_t>((raw0 >> 16) & 0xFu);
+-                si.max_anisotropy = static_cast<uint32_t>(((raw0 >> 20) & 0xFu) + 1u);
+-                si.lod_min = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 24) & 0xFFFFu));
+-                si.lod_max = fp16_bits_to_float32(static_cast<uint16_t>((raw0 >> 40) & 0xFFFFu));
+-                si.border_color = static_cast<uint32_t>((raw0 >> 56) & 0x3u);
+-                si.raw_state[0] = raw0;
+-                si.raw_state[1] = raw1;
+-                std::snprintf(si.global_name, sizeof(si.global_name), "%s", gv.name.c_str());
+-                meta_.inline_samplers.push_back(si);
+-
+-                AirArgMeta fake_arg{};
+-                fake_arg.location_index = stage_idx;
+-                fake_arg.address_space = 2;
+-                fake_arg.arg_name = gv.name;
+-                record_binding(NM_AIR_BIND_INLINE_SAMPLER, fake_arg, slot);
+-            }
+-
+-            PointerRef pr;
+-            pr.kind = PtrKind::InlineSampler;
+-            pr.metal_index = stage_idx;
+-            pr.desc_slot = slot;
+-            pr.pointee_tid = gv.value_type_id;
+-            pr.byte_offset = nir_imm_int(&b_, 0);
+-
++            PointerRef pr = inline_sampler_ptr(raw0, raw1, gv.name, gv.value_type_id);
++            if (pr.kind != PtrKind::InlineSampler) return PointerRef{};
+             const_global_ptrs_[gkey] = pr;
+             return pr;
+         }
+@@ -6569,15 +6596,23 @@ private:
+                                 if (nir_def *va = materialize_buffer_va(p)) {
+                                     return nir_ieq_imm(&b_, va, 0);
+                                 }
+-                                return nullptr;
++                                // Descriptor-bound non-VA buffer pointers (e.g. constant/device arg buffers)
++                                // cannot materialize a 64-bit VA; treat as non-null unless marked null/dead.
++                                return nir_imm_bool(&b_, p.is_null_or_dead_const);
+                             }
+                             case PtrKind::LocalAlloca:
+                             case PtrKind::ConstGlobalData:
+                             case PtrKind::FuncConstGlobal:
+                             case PtrKind::FunctionRef:
+                             case PtrKind::InlineSampler:
++                            case PtrKind::Sampler:
+                             case PtrKind::ThreadgroupBuffer:
++                            case PtrKind::VisibleFuncTable:
++                            case PtrKind::VisibleFuncPtr:
++                            case PtrKind::BufferArray:
+                                 return nir_imm_false(&b_);
++                            case PtrKind::PredicatedOff:
++                                return nir_imm_true(&b_);
+                             case PtrKind::Selected: {
+                                 if (!p.sel_cond || !p.sel_true || !p.sel_false) return nullptr;
+                                 nir_def *tn = self(self, *p.sel_true);
+@@ -6645,7 +6680,30 @@ private:
+                                        (a.kind == PtrKind::ConstGlobalData && b.kind == PtrKind::ConstGlobalData &&
+                                         a.metal_index != b.metal_index) ||
+                                        (a.kind == PtrKind::LocalAlloca && b.kind != PtrKind::LocalAlloca) ||
+-                                       (b.kind == PtrKind::LocalAlloca && a.kind != PtrKind::LocalAlloca)) {
++                                       (b.kind == PtrKind::LocalAlloca && a.kind != PtrKind::LocalAlloca) ||
++                                       (a.kind != b.kind &&
++                                        a.kind != PtrKind::GlobalAddr && b.kind != PtrKind::GlobalAddr &&
++                                        !((a.kind == PtrKind::DeviceBuffer && b.kind == PtrKind::ConstantBuffer) ||
++                                          (a.kind == PtrKind::ConstantBuffer && b.kind == PtrKind::DeviceBuffer)))) {
++                                // Distinct non-aliasing Metal address spaces / storage kinds.
++                                base_eq = nir_imm_false(&b_);
++                            } else if (a.kind == b.kind && a.metal_index != b.metal_index &&
++                                       (a.kind == PtrKind::Texture || a.kind == PtrKind::Sampler ||
++                                        a.kind == PtrKind::InlineSampler || a.kind == PtrKind::ThreadgroupBuffer)) {
++                                base_eq = nir_imm_false(&b_);
++                            } else if ((a.kind == PtrKind::DeviceBuffer || a.kind == PtrKind::ConstantBuffer) &&
++                                       (b.kind == PtrKind::DeviceBuffer || b.kind == PtrKind::ConstantBuffer) &&
++                                       !can_materialize_buffer_va(a) && !can_materialize_buffer_va(b)) {
++                                // Only fall back to false when NEITHER side can materialize a VA (different slots
++                                // may still alias the same MTLBuffer when VA is unavailable); log once for audit.
++                                static bool sLoggedNonVaBufCmp = false;
++                                if (!sLoggedNonVaBufCmp) {
++                                    sLoggedNonVaBufCmp = true;
++                                    std::fprintf(stderr,
++                                                 "[air-to-nir] cmp_ptrs_eq: non-VA buffer fallback false (a=%u:%u b=%u:%u)\n",
++                                                 static_cast<unsigned>(a.kind), a.metal_index,
++                                                 static_cast<unsigned>(b.kind), b.metal_index);
++                                }
+                                 base_eq = nir_imm_false(&b_);
+                             }
+                             if (!base_eq) return nullptr;
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 827dd93..b8ccef9 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -51,7 +51,7 @@ bool a740_preamble_consts_enabled() {
+     return sEnabled;
+ }
+ 
+-constexpr const char *kRevisionPrefix = "air-to-nir-v36-a725noep-ssbo-texpres-up67";
++constexpr const char *kRevisionPrefix = "air-to-nir-v36-a725noep-ssbo-texpres-up67-fx415";
+ constexpr const char *kRevisionMesaSuffix = "+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index eaabb70..cfeb882 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -4294,6 +4294,31 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                  static_cast<uint64_t>(fb_fetch_barrier_count) * gmem_active_tiles > fb_barrier_tile_limit)) {
+                                 fb_fetch_pre_vsc_demote = true;
+                             }
++                            // fuxi r383: the compositor's glass passes are full-screen load+store FB-fetch passes of few draws on the
++                            // LINEAR scanout surface; the 2-4 tile GMEM load/store alone costs ~0.7-0.9 ms each, 5-7 times a frame
++                            // (r382). Draw them in SYSMEM.
++                            // r385: only passes that resume a surface an earlier pass of this batch drew (the first, full-screen pass has large
++                            // overlaps and is faster in GMEM: 0.9-1.1 ms against 1.3-1.9).
++                            bool resumes_target = false;
++                            for (uint32_t j = 0u; j < ci && !resumes_target; ++j) {
++                                if (commands[j].opcode != NM_CMD_BEGIN_PASS ||
++                                    commands[j].payload_bytes < sizeof(NmRenderPassBeginPayload)) continue;
++                                NmRenderPassBeginPayload prev{};
++                                std::memcpy(&prev, batch_bytes + hdr.payload_offset + commands[j].payload_offset, sizeof(prev));
++                                resumes_target = prev.color_count >= 1u && prev.colors[0].va == rp.colors[0].va;
++                            }
++                            if (resumes_target &&
++                                limits.chip_id == NM_ADRENO740_CHIP_ID && gmem_active_tiles > 1u && pass_draw_count <= 96u &&
++                                rp.color_count == 1u && !rp.has_depth_stencil &&
++                                (rp.sample_count ? rp.sample_count : 1u) == 1u &&
++                                rp.colors[0].va != 0ULL &&
++                                // 12-16: also the compressed shadow of the scanout surface (full-screen only), same passes
++                                (rp.colors[0].layout == NM_LAYOUT_LINEAR ||
++                                 (rp.colors[0].layout == NM_LAYOUT_UBWC_4 && rp.colors[0].width >= 1080u && rp.colors[0].height >= 2000u)) &&
++                                rp.colors[0].load_action == NM_LOAD_ACTION_LOAD &&
++                                rp.colors[0].store_action == NM_STORE_ACTION_STORE) {
++                                fb_fetch_pre_vsc_demote = true;
++                            }
+                         }
+                         // SB6_FS_TEX reload points: when the body binds framebuffer-fetch pipelines,
+                         // split it right after each such bind and emit the load from IB1 between the
+@@ -5122,6 +5147,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 pe.mrt = static_cast<uint16_t>(rp.color_count);
+                                 pe.tiles = static_cast<uint16_t>(std::min<uint32_t>(gmem_active_tiles, 65535u));
+                                 pe.flags = pack_rp_prof_flags(rp, run_hw_vsc, gmem_lrz_was_active);
++                                if (is_fb_fetch_pass) pe.flags |= (1u << 10);   // fuxi r383: F in the pass profile
+                                 pe.c0_fmt = rp.color_count > 0u ? rp.colors[0].pixel_format : 0u;
+                                 pe.ds_fmt = rp.has_depth_stencil ? rp.depth_stencil.pixel_format : 0u;
+                                 pe.ts_start_slot = prof_gmem_start;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 3f82df5..c52c810 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1726,11 +1726,92 @@ typedef NS_ENUM(uint8_t, NMV2IoSurfaceRootState) {
+ // BO_UNMAP churn while keeping `import rw` unpinned at refCount==0 so kernel `publishMapped()`
+ // never grows, and holding CFRetain(iosurface) strictly until confirmed kernel BO_FREE to prevent
+ // IOSurfaceID/VA recycling and int-233/234 vm_deallocate hangs without touching IOSurfaceIsInUse).
++// One format, as the per-pass timing report used: it is what reaches the cable through fuxi-logdump.
++static void fuxi_ub_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++static void fuxi_ub_log(const char *fmt, ...) {
++    char msg[256]; va_list ap; va_start(ap, fmt); vsnprintf(msg, sizeof msg, fmt, ap); va_end(ap);
++    os_log_error(OS_LOG_DEFAULT, "Fuxi-nm %{public}.*s", (int)strlen(msg), msg);
++}
++// nmcpu=1 (render server, log runs): where the frame's CPU time goes. Encode = first render encoder -> commit, commit = the driver's
++// commit call; wall against thread CPU time separates work from waiting. One line every 5 s.
++static BOOL fuxi_cpu_stat_on(void) {
++    static BOOL on; static dispatch_once_t once;
++    dispatch_once(&once, ^{const char *e = getenv("FUXI_NM_CPU"); on = e && e[0] == '1';});
++    return on;
++}
++static void fuxi_cpu_stat_add(uint64_t w0, uint64_t w1, uint64_t w2, uint64_t c0, uint64_t c1, uint64_t c2) {
++    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
++    static uint64_t n, ew, ec, cw, cc, emax, emaxc, cmax, e4, e4w, e4c, c1ms, start, lastEnd, gapN, gapSum;
++    const uint64_t e = w1 - w0, ecpu = c1 >= c0 ? c1 - c0 : 0, c = w2 - w1, ccpu = c2 - c1;
++    char line[240]; BOOL out = NO;
++    os_unfair_lock_lock(&lock);
++    if (!start) start = w2;
++    ++n; ew += e; ec += ecpu; cw += c; cc += ccpu;
++    if (e > emax) {emax = e; emaxc = ecpu;}
++    if (c > cmax) cmax = c;
++    if (e >= 4000000) {++e4; e4w += e; e4c += ecpu;}
++    if (c >= 1000000) ++c1ms;
++    if (lastEnd && w0 > lastEnd && w0 - lastEnd < 50000000) {++gapN; gapSum += w0 - lastEnd;}
++    lastEnd = w2;
++    if (w2 - start >= 5000000000ull) {
++        snprintf(line, sizeof line, "cpu n=%llu enc %llu/%llu us max %llu/%llu >=4ms %llu (%llu/%llu) commit %llu/%llu us max %llu >=1ms %llu gap %llu us",
++                 n, ew / n / 1000, ec / n / 1000, emax / 1000, emaxc / 1000, e4, e4 ? e4w / e4 / 1000 : 0, e4 ? e4c / e4 / 1000 : 0,
++                 cw / n / 1000, cc / n / 1000, cmax / 1000, c1ms, gapN ? gapSum / gapN / 1000 : 0);
++        out = YES; n = ew = ec = cw = cc = emax = emaxc = cmax = e4 = e4w = e4c = c1ms = gapN = gapSum = 0; start = w2;
++    }
++    os_unfair_lock_unlock(&lock);
++    if (out) fuxi_ub_log("%s", line);
++}
++static inline BOOL nm_v2_scanout_ubwc_shadow_enabled(void) {
++    static BOOL sEnabled = NO;
++    static dispatch_once_t sOnce;
++    dispatch_once(&sOnce, ^{
++        const char *e = getenv("NM_SCANOUT_UBWC_SHADOW");
++        if (e && e[0] != '\0' && e[0] != '0') {
++            const char *prog = getprogname();
++            sEnabled = (prog != nullptr && strcmp(prog, "backboardd") == 0);
++        }
++    });
++    return sEnabled;
++}
++static os_unfair_lock g_nm_ubwc_shadow_lock = OS_UNFAIR_LOCK_INIT;
++static std::atomic<uint32_t> g_nm_ubwc_shadow_active{0u};
++static std::atomic<uint64_t> g_nm_ubwc_shadow_hits{0ULL};
++static std::atomic<uint64_t> g_nm_ubwc_shadow_seeds{0ULL};
++static std::atomic<uint64_t> g_nm_ubwc_shadow_copybacks{0ULL};
++static std::atomic<uint64_t> g_nm_ubwc_shadow_fallbacks{0ULL};
++static std::atomic<uint64_t> g_nm_ubwc_shadow_last_log_ns{0ULL};
++static constexpr uint32_t kNMV2ScanoutUbwcShadowMaxActive = 6u;
++
++static inline void nm_v2_ubwc_shadow_maybe_log(void) {
++    if (!nm_v2_scanout_ubwc_shadow_enabled()) return;
++    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    uint64_t prevNs = g_nm_ubwc_shadow_last_log_ns.load(std::memory_order_relaxed);
++    if (prevNs != 0ULL && nowNs - prevNs < 5000000000ULL) return;
++    if (!g_nm_ubwc_shadow_last_log_ns.compare_exchange_strong(prevNs, nowNs, std::memory_order_relaxed)) return;
++    const uint32_t act = g_nm_ubwc_shadow_active.load(std::memory_order_relaxed);
++    const uint64_t h = g_nm_ubwc_shadow_hits.load(std::memory_order_relaxed);
++    const uint64_t sd = g_nm_ubwc_shadow_seeds.load(std::memory_order_relaxed);
++    const uint64_t cb = g_nm_ubwc_shadow_copybacks.load(std::memory_order_relaxed);
++    const uint64_t fb = g_nm_ubwc_shadow_fallbacks.load(std::memory_order_relaxed);
++    fuxi_ub_log("ubwc-shadow active=%u hits=%llu seed=%llu copyback=%llu fallback=%llu",
++          act, (unsigned long long)h, (unsigned long long)sd, (unsigned long long)cb, (unsigned long long)fb);
++    fprintf(stderr, "[NM-UBWC-SHADOW] active=%u hits=%llu seed=%llu copyback=%llu fallback=%llu\n",
++            act, (unsigned long long)h, (unsigned long long)sd, (unsigned long long)cb, (unsigned long long)fb);
++}
++
+ @interface NMV2IoSurfaceRoot : NSObject {
+ @public
+     __weak id<MTLDevice> _device;
+     NMV2BackendBox *_backendBox;
+     NmV2ResourceInfo _res;
++    NmV2ResourceInfo _ubwcShadowRes;       // Optional private UBWC 4.0 shadow (backboardd fullscreen BGRA8 RT)
++    NmV2ResourceInfo _ubwcLinearViewRes;   // Linear IOSurface view matching _ubwcShadowRes for A2D seed/copyback
++    uint32_t _ubwcShadowPitch;
++    uint64_t _ubwcShadowBytes;
++    uint16_t _ubwcShadowFmt;
++    uint32_t _ubwcLastSeed;
++    BOOL _ubwcShadowValid;
+     IOSurfaceRef _iosurface;
+     uint64_t _pageAlignedBase;
+     uint64_t _totalPinBytes;
+@@ -1756,6 +1837,22 @@ @interface NMV2IoSurfaceRoot : NSObject {
+ 
+ @implementation NMV2IoSurfaceRoot
+ - (void)dealloc {
++    NmV2Device *ubwcDev = _backendBox ? _backendBox->_dev : nullptr;
++    if (_ubwcLinearViewRes.token_id != 0) {
++        if (ubwcDev) {
++            nm_v2_resource_destroy(ubwcDev, _ubwcLinearViewRes.token_id, _ubwcLinearViewRes.token_generation,
++                                   _ubwcLinearViewRes.token_kind, _ubwcLinearViewRes.token_flags);
++        }
++        _ubwcLinearViewRes.token_id = 0;
++    }
++    if (_ubwcShadowRes.token_id != 0) {
++        if (ubwcDev) {
++            nm_v2_resource_destroy(ubwcDev, _ubwcShadowRes.token_id, _ubwcShadowRes.token_generation,
++                                   _ubwcShadowRes.token_kind, _ubwcShadowRes.token_flags);
++        }
++        _ubwcShadowRes.token_id = 0;
++        g_nm_ubwc_shadow_active.fetch_sub(1u, std::memory_order_relaxed);
++    }
+     uint32_t destroyStatus = NM_V2_DESTROY_FREED;
+     if (_res.token_id != 0) {
+         NmV2Device *dev = _backendBox ? _backendBox->_dev : nullptr;
+@@ -2214,6 +2311,316 @@ - (void)dealloc {
+ [[maybe_unused]] static constexpr uint64_t kNMV2OwnedPoolMaxTotalBytes = 128ULL * 1024ULL * 1024ULL;
+ static constexpr size_t kNMV2OwnedPoolMaxCount = 512u;
+ static constexpr size_t kNMV2OwnedPoolMaxPending = 128u;
++static std::atomic<bool> gNmWsFinishHooked{false};
++static std::atomic<bool> gNmWsInExternalUpdate{false};
++static std::atomic<uint64_t> gNmWsExternalUpdateStartNs{0};
++static std::atomic<uint64_t> gNmCaUpdateBeganNs{0};
++static std::atomic<uint64_t> gNmCaLastAskNs{0};
++static std::atomic<bool> gNmCaPacingInstalled{false};
++static void nm_v2_ws_register_queue(id queue);
++static void nm_v2_ws_drain_pending_submits(void);
++
++static bool nm_v2_ios17_bootarg_eq(const char *args, const char *key) {
++    const size_t len = strlen(key);
++    for (const char *at = args; (at = strstr(at, key)); at += len) {
++        if ((at == args || at[-1] == ' ') && (at[len] == '\0' || at[len] == ' ')) return true;
++    }
++    return false;
++}
++
++static unsigned nm_v2_ios17_bootarg_hz(const char *args) {
++    for (const char *prefix : {"sheng-vsync=", "vsync="}) {
++        const size_t len = strlen(prefix);
++        for (const char *at = args; (at = strstr(at, prefix)); at += len) {
++            if (at == args || at[-1] == ' ') {
++                int v = atoi(at + len);
++                if (v >= 30 && v <= 240) return (unsigned)v;
++            }
++        }
++    }
++    return 120u;
++}
++
++static std::atomic<uint64_t> gNmCntBegin{0}, gNmCntFinish{0}, gNmCntWake{0}, gNmCntWsAsync{0}, gNmCntWsInline{0};
++static int gNmTripleOk = -1, gNmTripleIdx = -1;
++
++struct Nm17Prof2sAtomic {
++    std::atomic<uint64_t> cb{0}, caw{0}, sub{0}, subInl{0}, mainCnt{0}, extW{0}, pres{0};
++    std::atomic<uint64_t> rp{0}, draws{0};
++    std::atomic<uint64_t> wk2cSum{0}, wk2cMax{0}, wk2cN{0};
++    std::atomic<uint64_t> encW{0}, encMax{0};
++    std::atomic<uint64_t> cmtW{0}, cmtMax{0};
++    std::atomic<uint64_t> ubwcN{0}, ubwcSum{0}, ubwcMax{0};
++    std::atomic<uint64_t> wSN{0}, wSSum{0}, wSMax{0};
++    std::atomic<uint64_t> wCN{0}, wCSum{0}, wCMax{0};
++    std::atomic<uint64_t> drnN{0}, drnSum{0}, drnMax{0};
++    std::atomic<uint64_t> psoN{0}, psoSum{0}, psoMax{0};
++    std::atomic<uint64_t> lastPrintNs{0};
++};
++static Nm17Prof2sAtomic gNmProf;
++
++static inline void nm_prof_max(std::atomic<uint64_t> &dst, uint64_t v) {
++    uint64_t cur = dst.load(std::memory_order_relaxed);
++    while (v > cur && !dst.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
++}
++
++static inline uint64_t nm_prof_tcpu_ns(void) {
++    return 0ULL; // CLOCK_THREAD_CPUTIME_ID triggers signal 9 ns 25 code 0xdd in unixnu
++}
++
++static inline void nm_prof_maybe_emit(uint64_t nowNs) {
++    uint64_t prev = gNmProf.lastPrintNs.load(std::memory_order_relaxed);
++    if (prev == 0ULL) {
++        gNmProf.lastPrintNs.compare_exchange_strong(prev, nowNs, std::memory_order_relaxed);
++        return;
++    }
++    if (nowNs < prev + 2000000000ULL) return;
++    if (!gNmProf.lastPrintNs.compare_exchange_strong(prev, nowNs, std::memory_order_relaxed)) return;
++    const uint64_t cb = gNmProf.cb.exchange(0, std::memory_order_relaxed);
++    const uint64_t caw = gNmProf.caw.exchange(0, std::memory_order_relaxed);
++    const uint64_t sub = gNmProf.sub.exchange(0, std::memory_order_relaxed);
++    const uint64_t subInl = gNmProf.subInl.exchange(0, std::memory_order_relaxed);
++    const uint64_t mainCnt = gNmProf.mainCnt.exchange(0, std::memory_order_relaxed);
++    const uint64_t extW = gNmProf.extW.exchange(0, std::memory_order_relaxed);
++    const uint64_t pres = gNmProf.pres.exchange(0, std::memory_order_relaxed);
++    const uint64_t rp = gNmProf.rp.exchange(0, std::memory_order_relaxed);
++    const uint64_t dr = gNmProf.draws.exchange(0, std::memory_order_relaxed);
++    const uint64_t wk2cSum = gNmProf.wk2cSum.exchange(0, std::memory_order_relaxed);
++    const uint64_t wk2cMax = gNmProf.wk2cMax.exchange(0, std::memory_order_relaxed);
++    const uint64_t wk2cN = gNmProf.wk2cN.exchange(0, std::memory_order_relaxed);
++    const uint64_t encW = gNmProf.encW.exchange(0, std::memory_order_relaxed);
++    const uint64_t encMax = gNmProf.encMax.exchange(0, std::memory_order_relaxed);
++    const uint64_t cmtW = gNmProf.cmtW.exchange(0, std::memory_order_relaxed);
++    const uint64_t cmtMax = gNmProf.cmtMax.exchange(0, std::memory_order_relaxed);
++    const uint64_t ubwcN = gNmProf.ubwcN.exchange(0, std::memory_order_relaxed);
++    const uint64_t ubwcSum = gNmProf.ubwcSum.exchange(0, std::memory_order_relaxed);
++    const uint64_t ubwcMax = gNmProf.ubwcMax.exchange(0, std::memory_order_relaxed);
++    const uint64_t wSN = gNmProf.wSN.exchange(0, std::memory_order_relaxed);
++    const uint64_t wSSum = gNmProf.wSSum.exchange(0, std::memory_order_relaxed);
++    const uint64_t wSMax = gNmProf.wSMax.exchange(0, std::memory_order_relaxed);
++    const uint64_t wCN = gNmProf.wCN.exchange(0, std::memory_order_relaxed);
++    const uint64_t wCSum = gNmProf.wCSum.exchange(0, std::memory_order_relaxed);
++    const uint64_t wCMax = gNmProf.wCMax.exchange(0, std::memory_order_relaxed);
++    const uint64_t drnN = gNmProf.drnN.exchange(0, std::memory_order_relaxed);
++    const uint64_t drnSum = gNmProf.drnSum.exchange(0, std::memory_order_relaxed);
++    const uint64_t drnMax = gNmProf.drnMax.exchange(0, std::memory_order_relaxed);
++    const uint64_t psoN = gNmProf.psoN.exchange(0, std::memory_order_relaxed);
++    const uint64_t psoSum = gNmProf.psoSum.exchange(0, std::memory_order_relaxed);
++    const uint64_t psoMax = gNmProf.psoMax.exchange(0, std::memory_order_relaxed);
++    const uint64_t totCb = cb + caw;
++    if (totCb == 0 && sub == 0 && psoN == 0 && wSN == 0 && wCN == 0) return;
++    const uint64_t d = totCb ? totCb : 1;
++    const uint64_t wd = wk2cN ? wk2cN : 1;
++    fprintf(stderr,
++            "[NM17-PROF] cb=%llu caw=%llu sub=%llu(%llu) main=%llu extW=%llu pres=%llu rp=%llu dr=%llu enc=%llu/%llu cmt=%llu/%llu ubwc=%llu/%llu/%llu wS=%llu/%llu/%llu wC=%llu/%llu/%llu pso=%llu/%llu/%llu | b=%llu f=%llu w=%llu a=%llu i=%llu\n",
++            (unsigned long long)cb, (unsigned long long)caw,
++            (unsigned long long)sub, (unsigned long long)subInl,
++            (unsigned long long)mainCnt, (unsigned long long)extW, (unsigned long long)pres,
++            (unsigned long long)rp, (unsigned long long)dr,
++            (unsigned long long)(encW / d / 1000), (unsigned long long)(encMax / 1000),
++            (unsigned long long)(cmtW / d / 1000), (unsigned long long)(cmtMax / 1000),
++            (unsigned long long)ubwcN, (unsigned long long)(ubwcSum / 1000), (unsigned long long)(ubwcMax / 1000),
++            (unsigned long long)wSN, (unsigned long long)(wSSum / 1000), (unsigned long long)(wSMax / 1000),
++            (unsigned long long)wCN, (unsigned long long)(wCSum / 1000), (unsigned long long)(wCMax / 1000),
++            (unsigned long long)psoN, (unsigned long long)(psoSum / 1000), (unsigned long long)(psoMax / 1000),
++            (unsigned long long)gNmCntBegin.load(std::memory_order_relaxed),
++            (unsigned long long)gNmCntFinish.load(std::memory_order_relaxed),
++            (unsigned long long)gNmCntWake.load(std::memory_order_relaxed),
++            (unsigned long long)gNmCntWsAsync.load(std::memory_order_relaxed),
++            (unsigned long long)gNmCntWsInline.load(std::memory_order_relaxed));
++    (void)wk2cSum; (void)wk2cMax; (void)wd; (void)drnN; (void)drnSum; (void)drnMax;
++    fflush(stderr);
++}
++
++static inline void nm_prof_add_cb(uint64_t w0, uint64_t w1, uint64_t w2, uint64_t c0, uint64_t c1, uint64_t c2,
++                                  uint64_t rpCnt, uint64_t drawCnt, uint64_t wkNs) {
++    (void)c0; (void)c1; (void)c2;
++    const uint64_t ew = (w1 >= w0) ? (w1 - w0) : 0;
++    const uint64_t cw = (w2 >= w1) ? (w2 - w1) : 0;
++    gNmProf.cb.fetch_add(1, std::memory_order_relaxed);
++    gNmProf.rp.fetch_add(rpCnt, std::memory_order_relaxed);
++    gNmProf.draws.fetch_add(drawCnt, std::memory_order_relaxed);
++    gNmProf.encW.fetch_add(ew, std::memory_order_relaxed);
++    nm_prof_max(gNmProf.encMax, ew);
++    gNmProf.cmtW.fetch_add(cw, std::memory_order_relaxed);
++    nm_prof_max(gNmProf.cmtMax, cw);
++    if (wkNs && w2 > wkNs && (w2 - wkNs) < 100000000ULL) {
++        const uint64_t d = w2 - wkNs;
++        gNmProf.wk2cN.fetch_add(1, std::memory_order_relaxed);
++        gNmProf.wk2cSum.fetch_add(d, std::memory_order_relaxed);
++        nm_prof_max(gNmProf.wk2cMax, d);
++    }
++    nm_prof_maybe_emit(w2);
++}
++static inline void nm_prof_add_waitS(uint64_t ns) {
++    gNmProf.wSN.fetch_add(1, std::memory_order_relaxed);
++    gNmProf.wSSum.fetch_add(ns, std::memory_order_relaxed);
++    nm_prof_max(gNmProf.wSMax, ns);
++}
++static inline void nm_prof_add_waitC(uint64_t ns) {
++    gNmProf.wCN.fetch_add(1, std::memory_order_relaxed);
++    gNmProf.wCSum.fetch_add(ns, std::memory_order_relaxed);
++    nm_prof_max(gNmProf.wCMax, ns);
++}
++static inline void nm_prof_add_drain(uint64_t ns) {
++    gNmProf.drnN.fetch_add(1, std::memory_order_relaxed);
++    gNmProf.drnSum.fetch_add(ns, std::memory_order_relaxed);
++    nm_prof_max(gNmProf.drnMax, ns);
++}
++static inline void nm_prof_add_pso(uint64_t ns) {
++    gNmProf.psoN.fetch_add(1, std::memory_order_relaxed);
++    gNmProf.psoSum.fetch_add(ns, std::memory_order_relaxed);
++    nm_prof_max(gNmProf.psoMax, ns);
++}
++static inline void nm_prof_add_caw(uint64_t w0, uint64_t w1, uint64_t w2, uint64_t rpCnt, uint64_t drawCnt,
++                                   bool isMain, bool hasExtW, bool hasPres) {
++    const uint64_t ew = (w0 && w1 >= w0) ? (w1 - w0) : 0;
++    const uint64_t cw = (w2 >= w1) ? (w2 - w1) : 0;
++    gNmProf.caw.fetch_add(1, std::memory_order_relaxed);
++    if (isMain) gNmProf.mainCnt.fetch_add(1, std::memory_order_relaxed);
++    if (hasExtW) gNmProf.extW.fetch_add(1, std::memory_order_relaxed);
++    if (hasPres) gNmProf.pres.fetch_add(1, std::memory_order_relaxed);
++    gNmProf.rp.fetch_add(rpCnt, std::memory_order_relaxed);
++    gNmProf.draws.fetch_add(drawCnt, std::memory_order_relaxed);
++    gNmProf.encW.fetch_add(ew, std::memory_order_relaxed);
++    nm_prof_max(gNmProf.encMax, ew);
++    gNmProf.cmtW.fetch_add(cw, std::memory_order_relaxed);
++    nm_prof_max(gNmProf.cmtMax, cw);
++    nm_prof_maybe_emit(w2);
++}
++static inline void nm_prof_add_sub(bool inl, uint64_t nowNs) {
++    gNmProf.sub.fetch_add(1, std::memory_order_relaxed);
++    if (inl) gNmProf.subInl.fetch_add(1, std::memory_order_relaxed);
++    nm_prof_maybe_emit(nowNs);
++}
++static inline void nm_prof_add_ubwc(uint64_t ns) {
++    gNmProf.ubwcN.fetch_add(1, std::memory_order_relaxed);
++    gNmProf.ubwcSum.fetch_add(ns, std::memory_order_relaxed);
++    nm_prof_max(gNmProf.ubwcMax, ns);
++}
++
++extern "C" void nm_v2_ios17_install_ca_pacing(void) {
++    const char *prog = getprogname();
++    if (!prog || (strcmp(prog, "WindowServer") != 0 && strcmp(prog, "backboardd") != 0)) return;
++    bool expected = false;
++    if (!gNmCaPacingInstalled.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
++
++    char args[2048] = {};
++    size_t sz = sizeof(args) - 1;
++    (void)sysctlbyname("kern.bootargs", args, &sz, nullptr, 0);
++
++    // 1. CA_FORCE_TRIPLE_BUFFERED_LATENCY (default ON for backboardd; opt-out: ca-triple-buffer=0)
++    if (!nm_v2_ios17_bootarg_eq(args, "ca-triple-buffer=0")) {
++        auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
++        auto optionName = reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
++        unsigned index = ~0u;
++        for (unsigned i = 0; optionName && i < 1024; ++i) {
++            const char *name = optionName(i);
++            if (!name) break;
++            if (strcmp(name, "CA_FORCE_TRIPLE_BUFFERED_LATENCY") == 0) {
++                index = i;
++                break;
++            }
++        }
++        gNmTripleOk = (setOption && index != ~0u) ? 1 : 0;
++        gNmTripleIdx = (int)index;
++        if (setOption && index != ~0u) {
++            setOption(index, true);
++        }
++        fuxi_ub_log("ca-triple-buf ok=%d idx=%u", gNmTripleOk, index);
++    }
++
++    // 2. ca-free-wakeup + WS RT commit offload (default ON for backboardd; opt-out: ca-free-wakeup=0)
++    if (!nm_v2_ios17_bootarg_eq(args, "ca-free-wakeup=0")) {
++        const unsigned hz = nm_v2_ios17_bootarg_hz(args);
++        const double refresh = 1.0 / (double)hz;
++        Class display = objc_getClass("CAWindowServerDisplay");
++        if (!display) {
++            gNmCaPacingInstalled.store(false, std::memory_order_release);
++            fuxi_ub_log("ca-pacing deferred: CAWindowServerDisplay not loaded yet");
++            return;
++        }
++        static SEL wakeSel = sel_registerName("nextWakeupTime");
++        static SEL beginSel = sel_registerName("beginExternalUpdate:usingSoftwareRenderer:");
++        static SEL finishSel = sel_registerName("finishExternalUpdate:withFlags:debugInfo:");
++        Method wake = class_getInstanceMethod(display, wakeSel);
++        Method begin = class_getInstanceMethod(display, beginSel);
++        Method finishM = class_getInstanceMethod(display, finishSel);
++        BOOL okWake = NO, okFinish = NO;
++        if (begin && method_getNumberOfArguments(begin) == 4) {
++            static auto beginOriginal = reinterpret_cast<uint64_t (*)(id, SEL, void *, uint64_t)>(
++                method_getImplementation(begin));
++            method_setImplementation(begin, imp_implementationWithBlock(^uint64_t(id selfObj, void *update, uint64_t software) {
++                const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++                const uint64_t askedNs = gNmCaLastAskNs.load(std::memory_order_relaxed);
++                gNmCaUpdateBeganNs.store((askedNs && nowNs > askedNs && (nowNs - askedNs) < 3000000ULL) ? askedNs : nowNs,
++                                         std::memory_order_relaxed);
++                gNmWsExternalUpdateStartNs.store(nowNs, std::memory_order_relaxed);
++                gNmWsInExternalUpdate.store(true, std::memory_order_release); gNmCntBegin.fetch_add(1u, std::memory_order_relaxed);
++                return beginOriginal(selfObj, beginSel, update, software);
++            }));
++            if (finishM && method_getNumberOfArguments(finishM) == 5) {
++                static auto finishOriginal = reinterpret_cast<BOOL (*)(id, SEL, void *, uint32_t, uint64_t)>(
++                    method_getImplementation(finishM));
++                method_setImplementation(finishM, imp_implementationWithBlock(^BOOL(id selfObj, void *update, uint32_t flags, uint64_t debugInfo) {
++                    { uint64_t _dt0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); nm_v2_ws_drain_pending_submits(); nm_prof_add_drain(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - _dt0); }
++                    gNmWsInExternalUpdate.store(false, std::memory_order_release); gNmCntFinish.fetch_add(1u, std::memory_order_relaxed);
++                    return finishOriginal(selfObj, finishSel, update, flags, debugInfo);
++                }));
++                gNmWsFinishHooked.store(true, std::memory_order_release);
++                okFinish = YES;
++            }
++            if (wake && method_getTypeEncoding(wake)[0] == 'd') {
++                static auto wakeGrid = reinterpret_cast<double (*)(id, SEL)>(method_getImplementation(wake));
++                method_setImplementation(wake, imp_implementationWithBlock(^double(id selfObj) {
++                    const double grid = wakeGrid(selfObj, wakeSel);
++                    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++                    gNmCaLastAskNs.store(nowNs, std::memory_order_relaxed); gNmCntWake.fetch_add(1u, std::memory_order_relaxed);
++                    const uint64_t beganNs = gNmCaUpdateBeganNs.load(std::memory_order_relaxed);
++                    if (grid <= 0.0 || !beganNs) return grid;
++                    const double now = (double)nowNs * 1e-9;
++                    const double start = (double)beganNs * 1e-9;
++                    if (now - start > 1.0) return grid;
++                    const double due = start + refresh - 0.0005;
++                    const double ahead = start + 1.25 * refresh + 0.001;
++                    if (now < due) return due < grid ? due : grid;
++                    return now > ahead ? now : ahead;
++                }));
++                okWake = YES;
++            }
++        }
++        fuxi_ub_log("ca-pacing hz=%u wake=%d finish=%d", hz, okWake ? 1 : 0, okFinish ? 1 : 0);
++        fprintf(stderr, "[NM17-HOOK] init tb=%d idx=%d hz=%u begin=%d finish=%d wake=%d\n",
++                gNmTripleOk, gNmTripleIdx, hz, begin ? 1 : 0, okFinish ? 1 : 0, okWake ? 1 : 0);
++        if (!okWake || !okFinish || !begin) {
++            unsigned int mc = 0;
++            Method *mlist = class_copyMethodList(display, &mc);
++            int emitted = 0;
++            for (unsigned int mi = 0; mi < mc && emitted < 16; ++mi) {
++                const char *sn = sel_getName(method_getName(mlist[mi]));
++                if (sn && (strstr(sn, "ExternalUpdate") || strstr(sn, "Wakeup") || strstr(sn, "wakeup"))) {
++                    fprintf(stderr, "[NM17-HOOK] sel %s args=%u enc=%s\n",
++                            sn, method_getNumberOfArguments(mlist[mi]), method_getTypeEncoding(mlist[mi]) ?: "?");
++                    emitted++;
++                }
++            }
++            free(mlist);
++        }
++        fflush(stderr);
++        static dispatch_source_t sHookTimer = nil;
++        sHookTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
++        dispatch_source_set_timer(sHookTimer, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), 3 * NSEC_PER_SEC, 200 * NSEC_PER_MSEC);
++        dispatch_source_set_event_handler(sHookTimer, ^{
++            nm_prof_maybe_emit(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
++        });
++        dispatch_resume(sHookTimer);
++    }
++}
++
++__attribute__((constructor)) static void nm_v2_init_ca_pacing_ctor(void) {
++    nm_v2_ios17_install_ca_pacing();
++}
++
+ static inline BOOL nm_v2_is_window_server_proc(void) {
+     static BOOL sIsWs = NO;
+     static dispatch_once_t sOnce;
+@@ -9374,6 +9781,7 @@ @interface NMV2Texture : NMV2Object <MTLTexture> {
+     BOOL _isImmutableGpuRo; // #912 P0-1: inherited from immutable-RO parent buffer (blocks BOTH GPU & CPU writes)
+     BOOL _aliasable;
+     BOOL _iosurfaceUseCounted;
++    BOOL _borrowsRootUbwcShadow; // YES when _res aliases _iosurfaceRoot->_ubwcShadowRes (owned by root)
+     BOOL _isBufferShadow;
+     NSUInteger _bufShadowOrigBpr;
+     NSUInteger _bufShadowLastRowBytes;
+@@ -10728,6 +11136,7 @@ - (dispatch_queue_t)completionQueue;
+ - (void)setSubmissionQueue:(dispatch_queue_t)queue;
+ - (dispatch_queue_t)commitQueue;
+ - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline;
++- (void)_waitForPendingSubmissions;
+ - (BOOL)_isOnSubmitQueue;
+ - (void)_takeOverReadyOnSubmitQueueUpTo:(NMV2CommandBuffer *)targetCb;
+ - (void)_drainSubmitWorker;
+@@ -10813,6 +11222,30 @@ - (void)dealloc {
+ // Reusable CB-owned render-encoder binding table (~5.2 KiB), shrinking per-pass
+ // `NMV2RenderCommandEncoder` allocations to ~256 bytes and avoiding per-pass full-table bzero
+ // (O(popcount) dirty-slot reset on endEncoding, inspired by ios-on-switch-lmao RenderEncoder slimming).
++struct NMV2BindlessRefStorage {
++    uint64_t stackIds[64];
++    uint32_t stackGens[64];
++    uint16_t stackKinds[64];
++    uint16_t stackFlags[64];
++    uint8_t stackWrites[64];
++    uint32_t stackCount = 0u;
++    std::vector<uint64_t> heapIds;
++    std::vector<uint32_t> heapGens;
++    std::vector<uint16_t> heapKinds;
++    std::vector<uint16_t> heapFlags;
++    std::vector<uint8_t> heapWrites;
++    inline void reset() noexcept {
++        stackCount = 0u;
++        if (__builtin_expect(!heapIds.empty(), 0)) {
++            heapIds.clear();
++            heapGens.clear();
++            heapKinds.clear();
++            heapFlags.clear();
++            heapWrites.clear();
++        }
++    }
++};
++
+ struct NMV2RenderSlotTable {
+     MTLViewport viewports[kNMV2MaxViewports];
+     MTLScissorRect scissors[kNMV2MaxViewports];
+@@ -10847,6 +11280,8 @@ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+     NMV2RenderSlotTable *_renderSlotTable; // Lazily allocated once per CB, reused across render passes
+     BOOL _renderSlotTableInUse;
+     NMV2TransientBO *_oqScratchBo; // Lazily allocated 64 KiB scratch BO only when OQ is used in this CB
++    std::vector<NMV2CmdPhysAccess> _scratchPassAccesses;
++    NMV2BindlessRefStorage _cbBlRefs[2];
+     uint64_t _fenceValue;
+     MTLCommandBufferStatus _status;
+     NSError *_error;
+@@ -10912,6 +11347,7 @@ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+     BOOL _finished;
+     BOOL _countedDeferredPresent;
+     BOOL _hasGpuCommands;
++    BOOL _hasExternalIosurfaceWrite;
+     BOOL _hasEventWaits;
+     BOOL _retainedReferences;
+     uint32_t _diagDrawCount;
+@@ -10940,9 +11376,14 @@ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+     CFTimeInterval _kernelEndTime;
+     CFTimeInterval _gpuStartTime;
+     CFTimeInterval _gpuEndTime;
++    NSMutableArray<NMV2IoSurfaceRoot *> *_dirtyUbwcShadowRoots;
++    uint64_t _fxWall0, _fxCpu0;
++    uint32_t _fxRpCount;
+     BOOL _fpTracked;
+ }
+ @property(copy, nullable) NSString *label;
++- (void)_flushDirtyUbwcShadowsInCurrentBatch;
++- (void)_prepareUbwcShadowOf:(NMV2Texture *)tex write:(BOOL)write;
+ - (NSMutableDictionary *)userDictionary;
+ - (void)configWithCommandBufferDescriptor:(MTLCommandBufferDescriptor *)descriptor;
+ - (BOOL)_sealCurrentBatchSegment;
+@@ -11132,6 +11573,7 @@ @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+     __unsafe_unretained NMV2RenderPipelineState *_lastVsBindlessPso;
+     __unsafe_unretained NMV2RenderPipelineState *_lastFsBindlessPso;
+     std::vector<NMV2CmdPhysAccess> _scratchPhysAcc;
++    std::unique_ptr<NMV2BindlessRefStorage[]> _parallelBlRefs;
+     uint32_t _vsBufMask;
+     uint32_t _vsDirtyBufMask;
+     uint32_t _vsStrideMask;
+@@ -15088,7 +15530,7 @@ - (void)dealloc {
+                 }
+             }
+             _smallSlab = nil;
+-        } else if (_res.token_id != 0) {
++        } else if (_res.token_id != 0 && !_borrowsRootUbwcShadow) {
+             BOOL recycled = NO;
+             if (_ownedPoolAllocBytes > 0ULL && _ownedPoolEpoch != 0ULL &&
+                 !_heap && !_iosurface && !_parentBuffer && !_parentTexture &&
+@@ -15486,9 +15928,12 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     // render targets (usage=0x5/0x7) AND compute-only storage textures (usage=0x3, guarded by
+     // NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC=1). On iOS/A725 (ubwc_unorm_snorm_int_compatible=false),
+     // allow UBWC for compositor linear<->sRGB/FP16 backdrop targets while skipping other view textures.
++    // upstream 3706d81 (v421): heap render targets under 32K px (glyphs, icons, small effects) gain nothing from UBWC and pay a flag plane
++    // clear and a barrier each; TILE6_3 needs neither.
++    const BOOL isSmallHeapRt = ((uint64_t)desc.width * (uint64_t)desc.height) < 32768ULL;
+     const BOOL wantUbwc =
+         (sampleCount == 1) &&
+-        !sDisableHeapUbwc &&
++        !sDisableHeapUbwc && !isSmallHeapRt &&
+ #if TARGET_OS_IPHONE
+         (((usage & MTLTextureUsagePixelFormatView) == 0) ||
+          nm_v2_a725_ubwc_view_safe_compositor(desc.pixelFormat)) &&
+@@ -20471,6 +20916,15 @@ - (pid_t)responsibleProcess { return _responsiblePid; }
+ - (void)setResponsibleProcess:(pid_t)pid { _responsiblePid = pid; }
+ - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
+     if (!cb) return;
++    if (nm_v2_is_window_server_proc()) {
++        const uint64_t _ut0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        nm_prof_add_sub(preferInline ? true : false, _ut0);
++        [cb _flushDirtyUbwcShadowsInCurrentBatch];
++        const uint64_t _ut1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        if (_ut1 > _ut0 + 5000ULL) nm_prof_add_ubwc(_ut1 - _ut0);
++    } else {
++        [cb _flushDirtyUbwcShadowsInCurrentBatch];
++    }
+     [cb _runCommitTimeUboCopies];
+     NSArray<NMV2ResidencySet *> *queueSets = nil;
+     NMV2_LOCK(self) {
+@@ -20733,9 +21187,44 @@ - (void)_drainSubmitWorker {
+     return cb;
+ }
+ - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
++- (void)_waitForPendingSubmissions {
++    if ([self _isOnSubmitQueue]) return;
++    [_queueCond lock];
++    while (_submitExecuting || _readyToSubmit.count > 0) {
++        _queueCondWaiters += 1u;
++        [_queueCond wait];
++        _queueCondWaiters -= 1u;
++    }
++    [_queueCond unlock];
++}
+ - (void)setQosLevel:(NSUInteger)level { (void)level; }
+ @end
+ 
++static os_unfair_lock gNmWsQueuesLock = OS_UNFAIR_LOCK_INIT;
++static NSHashTable<NMV2CommandQueue *> *gNmWsQueues = nil;
++
++static void nm_v2_ws_register_queue(id queue) {
++    if (!queue || !nm_v2_is_window_server_proc()) return;
++    os_unfair_lock_lock(&gNmWsQueuesLock);
++    if (!gNmWsQueues) {
++        gNmWsQueues = [NSHashTable weakObjectsHashTable];
++    }
++    [gNmWsQueues addObject:(NMV2CommandQueue *)queue];
++    os_unfair_lock_unlock(&gNmWsQueuesLock);
++}
++
++static void nm_v2_ws_drain_pending_submits(void) {
++    NSArray<NMV2CommandQueue *> *queues = nil;
++    os_unfair_lock_lock(&gNmWsQueuesLock);
++    if (gNmWsQueues && gNmWsQueues.count > 0) {
++        queues = [gNmWsQueues allObjects];
++    }
++    os_unfair_lock_unlock(&gNmWsQueuesLock);
++    for (NMV2CommandQueue *q in queues) {
++        [q _waitForPendingSubmissions];
++    }
++}
++
+ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
+                                                   NSArray<id<MTLAllocation>> *allocs) {
+     if (!batch || !allocs || allocs.count == 0) return;
+@@ -21116,12 +21605,18 @@ - (void)_enqueuePresentDrawable:(id<MTLDrawable>)drawable mode:(uint32_t)mode pa
+         }
+         // Phase 3 Layer 4: emit A740 CCU clean + CACHE_FLUSH7 + WAIT_MEM_WRITES + WFI
+         // and reject direct UBWC compressed scanout (Contract 7) before display handoff.
++        NmV2ResourceInfo presentRes = nmTex->_res;
++        if (nmTex->_borrowsRootUbwcShadow && nmTex->_iosurfaceRoot &&
++            nmTex->_iosurfaceRoot->_ubwcLinearViewRes.token_id != 0) {
++            [self _flushDirtyUbwcShadowsInCurrentBatch];
++            presentRes = nmTex->_iosurfaceRoot->_ubwcLinearViewRes;
++        }
+         const int32_t rc = nm_v2_batch_present_drawable(
+             _batch,
+-            nmTex->_res.token_id,
+-            nmTex->_res.token_generation,
+-            nmTex->_res.token_kind,
+-            nmTex->_res.token_flags);
++            presentRes.token_id,
++            presentRes.token_generation,
++            presentRes.token_kind,
++            presentRes.token_flags);
+         if (rc != NM_V2_OK) {
+             NMV2_LOCK(self) {
+                 if (!_error) {
+@@ -21157,8 +21652,72 @@ - (void)presentDrawable:(id<MTLDrawable>)drawable options:(NSDictionary *)option
+     (void)options;
+     [self presentDrawable:drawable];
+ }
++// Blit encoder users of a shadowed scanout surface: bring a stale shadow up to date first, and note a write for the copyback.
++- (void)_prepareUbwcShadowOf:(NMV2Texture *)tex write:(BOOL)write {
++    NMV2Texture *owner = tex ? (tex->_parentTexture ?: tex) : nil;
++    if (!_batch || !owner || !owner->_borrowsRootUbwcShadow || !owner->_iosurfaceRoot) return;
++    NMV2IoSurfaceRoot *root = owner->_iosurfaceRoot;
++    if (root->_ubwcShadowRes.token_id == 0 || root->_ubwcLinearViewRes.token_id == 0) return;
++    const BOOL dirty = _dirtyUbwcShadowRoots && [_dirtyUbwcShadowRoots indexOfObjectIdenticalTo:root] != NSNotFound;
++    const uint32_t seed = root->_iosurface ? IOSurfaceGetSeed(root->_iosurface) : 0u;
++    os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++    const BOOL stale = !dirty && (!root->_ubwcShadowValid || root->_ubwcLastSeed != seed);
++    os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++    if (stale) {
++        const int32_t rc = nm_v2_batch_blit_copy_texture(
++            _batch,
++            root->_ubwcLinearViewRes.token_id, root->_ubwcLinearViewRes.token_generation,
++            root->_ubwcLinearViewRes.token_kind, root->_ubwcLinearViewRes.token_flags,
++            root->_ubwcShadowRes.token_id, root->_ubwcShadowRes.token_generation,
++            root->_ubwcShadowRes.token_kind, root->_ubwcShadowRes.token_flags,
++            root->_width, root->_height);
++        if (rc != NM_V2_OK) {fuxi_ub_log("ubwc shadow blit seed failed rc=%d", rc); return;}
++        os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++        root->_ubwcShadowValid = YES;
++        root->_ubwcLastSeed = seed;
++        os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++        g_nm_ubwc_shadow_seeds.fetch_add(1ULL, std::memory_order_relaxed);
++        _hasGpuCommands = YES;
++    }
++    if (!dirty) nm_v2_cb_retain_fast(self, root);
++    if (write && !dirty) {
++        if (!_dirtyUbwcShadowRoots) _dirtyUbwcShadowRoots = [[NSMutableArray alloc] init];
++        [_dirtyUbwcShadowRoots addObject:root];
++    }
++}
++- (void)_flushDirtyUbwcShadowsInCurrentBatch {
++    if (!_batch || !_dirtyUbwcShadowRoots || _dirtyUbwcShadowRoots.count == 0) return;
++    NSArray<NMV2IoSurfaceRoot *> *roots = [_dirtyUbwcShadowRoots copy];
++    [_dirtyUbwcShadowRoots removeAllObjects];
++    for (NMV2IoSurfaceRoot *root in roots) {
++        if (!root || root->_ubwcShadowRes.token_id == 0 || root->_ubwcLinearViewRes.token_id == 0) continue;
++        const int32_t crc = nm_v2_batch_blit_copy_texture(
++            _batch,
++            root->_ubwcShadowRes.token_id, root->_ubwcShadowRes.token_generation,
++            root->_ubwcShadowRes.token_kind, root->_ubwcShadowRes.token_flags,
++            root->_ubwcLinearViewRes.token_id, root->_ubwcLinearViewRes.token_generation,
++            root->_ubwcLinearViewRes.token_kind, root->_ubwcLinearViewRes.token_flags,
++            root->_width, root->_height);
++        if (crc != NM_V2_OK) {
++            fuxi_ub_log("ubwc shadow copyback blit failed rc=%d %ux%u", crc, root->_width, root->_height);
++            NMV2_LOCK(self) {
++                if (!_error) _error = nm_make_error(crc, @"UBWC scanout shadow copyback blit failed");
++            }
++            continue;
++        }
++        const uint32_t curSeed = root->_iosurface ? IOSurfaceGetSeed(root->_iosurface) : 0u;
++        os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++        root->_ubwcLastSeed = curSeed;
++        root->_ubwcShadowValid = YES;
++        os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++        g_nm_ubwc_shadow_copybacks.fetch_add(1ULL, std::memory_order_relaxed);
++        _hasGpuCommands = YES;
++    }
++    nm_v2_ubwc_shadow_maybe_log();
++}
+ - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
+     if (![event isKindOfClass:[NMV2Event class]] || !_batch) return;
++    [self _flushDirtyUbwcShadowsInCurrentBatch];
+     BOOL hasPendingShadowWrite = NO;
+     NMV2_LOCK(self) {
+         if (_status >= MTLCommandBufferStatusCommitted) return;
+@@ -21215,6 +21774,7 @@ - (void)encodeSignalEventScheduled:(id<MTLEvent>)event value:(uint64_t)value {
+ - (BOOL)_sealCurrentBatchSegment {
+     NMV2DeviceState *st = nm_v2_state(_device);
+     if (!st || !st->_dev || !_batch) return NO;
++    [self _flushDirtyUbwcShadowsInCurrentBatch];
+     NmV2CommandBatch *fresh = nullptr;
+     if (nm_v2_batch_create(st->_dev, &fresh) != NM_V2_OK || !fresh) {
+         NMV2_LOCK(self) {
+@@ -21285,12 +21845,16 @@ - (BOOL)_recordCommandAccesses:(const std::vector<NMV2CmdPhysAccess> &)accesses
+ 
+     NMV2DeviceState *st = _deviceState ? _deviceState : nm_v2_state(_device);
+     BOOL anyShadow = NO;
++    BOOL anyExtIosWrite = NO;
+     for (const NMV2CmdPhysAccess &a : accesses) {
+-        if (a.shadowRoot != nil) {
+-            anyShadow = YES;
+-            break;
++        if (a.shadowRoot != nil) anyShadow = YES;
++        if (a.isWrite && (a.range.iosurfaceId != 0u || a.range.fallbackSurfPtr != 0ULL)) {
++            anyExtIosWrite = YES;
+         }
+     }
++    if (__builtin_expect(anyExtIosWrite, 0)) {
++        NMV2_LOCK(self) { _hasExternalIosurfaceWrite = YES; }
++    }
+     // R13/R14-2 fast-path: when no access is a shadow root and the active batch has no shadow syncs,
+     // Phases 0, 1, and 2 are guaranteed conflict-free -> single lock directly into Phase 3 with O(1)
+     // 2-slot recent-hit cache and same-BO read range coalescing (eliminates O(N^2) Sodium IB scan!).
+@@ -23227,6 +23791,22 @@ - (void)_runCommitTimeUboCopies {
+     }
+ }
+ - (void)commit {
++    if (nm_v2_is_window_server_proc() && _fxWall0) {
++        const uint64_t w1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), c1 = nm_prof_tcpu_ns();
++        const uint64_t w0 = _fxWall0, c0 = _fxCpu0;
++        const uint32_t rpc = _fxRpCount, drc = _diagDrawCount;
++        const uint64_t wk = gNmCaUpdateBeganNs.load(std::memory_order_relaxed);
++        [self _fxCommit];
++        nm_prof_add_cb(w0, w1, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), c0, c1, nm_prof_tcpu_ns(), rpc, drc, wk);
++        return;
++    }
++    if (!fuxi_cpu_stat_on() || !_fxWall0) {[self _fxCommit]; return;}
++    const uint64_t w1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), c1 = (uint64_t)0;
++    const uint64_t w0 = _fxWall0, c0 = _fxCpu0;
++    [self _fxCommit];
++    fuxi_cpu_stat_add(w0, w1, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), c0, c1, (uint64_t)0);
++}
++- (void)_fxCommit {
+     if (_queue) {
+         static dispatch_once_t inlineCommitOnce;
+         static BOOL inlineCommitEnabled = YES;
+@@ -23251,14 +23831,44 @@ - (void)commit {
+             return (e && e[0] != '\0') ? (uint32_t)strtoul(e, nullptr, 10) : 16u;
+         }();
+         const BOOL isGlQueue = (_queue->_isOpenGLQueue || _queue->_openGLModeEnabled);
++        static const BOOL sWsInlineCommit = []() -> BOOL {
++            const char *e = getenv("NM_V2_WS_INLINE_COMMIT");
++            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++        }();
++        const BOOL isWs = nm_v2_is_window_server_proc();
++        BOOL hasExtIosWrite = NO;
++        BOOL hasPresentAtCommit = NO;
++        if (isWs) {
++            NMV2_LOCK(self) {
++                hasExtIosWrite = _hasExternalIosurfaceWrite;
++                hasPresentAtCommit = (_presentedDrawables.count > 0);
++            }
++        }
++        BOOL wsInExtUpdate = NO;
++        if (isWs && pthread_main_np() != 0 &&
++            gNmWsFinishHooked.load(std::memory_order_acquire) &&
++            gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
++            const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++            const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
++            wsInExtUpdate = (nowNs >= startNs && (nowNs - startNs) < 150000000ULL);
++        }
++        const BOOL wsAsyncOk = isWs && !sWsInlineCommit && _queue->_rtSubmitExecutor != nullptr &&
++                               !hasPresentAtCommit && (!hasExtIosWrite || wsInExtUpdate);
+         const BOOL shouldOffloadAsync =
+-            _hasGpuCommands && !nm_v2_is_window_server_proc() && !nm_v2_is_ios_shell_proc() &&
+-            ((isGlQueue && sGlAsyncCommit) ||
+-             (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= sInlineMaxOps));
++            _hasGpuCommands &&
++            (wsAsyncOk ||
++             (!isWs && !nm_v2_is_ios_shell_proc() &&
++              ((isGlQueue && sGlAsyncCommit) ||
++               (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= sInlineMaxOps))));
+         const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync;
++        if (isWs) {
++            if (preferInline) gNmCntWsInline.fetch_add(1u, std::memory_order_relaxed);
++            else gNmCntWsAsync.fetch_add(1u, std::memory_order_relaxed);
++        }
+         [_queue _commitBuffer:self preferInline:preferInline];
+         return;
+     }
++    [self _flushDirtyUbwcShadowsInCurrentBatch];
+     [self _runCommitTimeUboCopies];
+     [self _registerCommittedShadowWritesIfNeeded];
+     BOOL shouldRun = NO;
+@@ -23286,6 +23896,46 @@ - (void)commitWithDeadline:(uint64_t)deadline {
+     [self commit];
+ }
+ - (BOOL)commitAndWaitUntilSubmitted {
++    const BOOL _profCaw = nm_v2_is_window_server_proc();
++    const uint64_t _cw0 = _profCaw ? _fxWall0 : 0ULL;
++    const uint64_t _cw1 = _profCaw ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
++    const uint32_t _crp = _profCaw ? _fxRpCount : 0u;
++    const uint32_t _cdr = _profCaw ? _diagDrawCount : 0u;
++    const bool _cmain = _profCaw ? (pthread_main_np() != 0) : false;
++    const bool _cextW = _profCaw ? (_hasExternalIosurfaceWrite ? true : false) : false;
++    const bool _cpres = _profCaw ? (_presentedDrawables.count > 0) : false;
++    struct _CawProfGuard {
++        BOOL on; uint64_t w0, w1; uint32_t rp, dr; bool isMain, extW, pres;
++        ~_CawProfGuard() {
++            if (on) nm_prof_add_caw(w0, w1, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), rp, dr, isMain, extW, pres);
++        }
++    } _cawGuard{_profCaw, _cw0, _cw1, _crp, _cdr, _cmain, _cextW, _cpres};
++    static const BOOL sWsSyncCaw = []() -> BOOL {
++        const char *e = getenv("NM_V2_WS_SYNC_CAW");
++        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++    }();
++    const BOOL isWs = nm_v2_is_window_server_proc();
++    if (_queue && isWs && !sWsSyncCaw && pthread_main_np() != 0 &&
++        _queue->_rtSubmitExecutor != nullptr && _hasGpuCommands &&
++        gNmWsFinishHooked.load(std::memory_order_acquire) &&
++        gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
++        const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
++        if (nowNs >= startNs && (nowNs - startNs) < 150000000ULL) {
++            BOOL canAsync = NO;
++            NMV2_LOCK(self) {
++                canAsync = (_presentedDrawables.count == 0 &&
++                            !_hasEventWaits &&
++                            _curBatchShadowSyncs.count == 0 &&
++                            _error == nil);
++            }
++            if (canAsync) {
++                gNmCntWsAsync.fetch_add(1u, std::memory_order_relaxed);
++                [_queue _commitBuffer:self preferInline:NO];
++                return ([self status] != MTLCommandBufferStatusError);
++            }
++        }
++    }
+     if (_queue) {
+         [_queue _commitBuffer:self preferInline:YES];
+     } else {
+@@ -23370,6 +24020,9 @@ - (void)_ensureSubmittedIfOnSubmitQueue {
+     }
+ }
+ - (void)waitUntilScheduled {
++    const BOOL _profWs = nm_v2_is_window_server_proc();
++    const uint64_t _wt0 = _profWs ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
++    struct _WsWaitGuard { BOOL on; uint64_t t0; ~_WsWaitGuard() { if (on) nm_prof_add_waitS(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0); } } _wg{_profWs, _wt0};
+     if ([self status] < MTLCommandBufferStatusCommitted) {
+         if (_queue) {
+             [_queue _commitBuffer:self preferInline:YES];
+@@ -23393,6 +24046,9 @@ - (void)waitUntilScheduled {
+     [_waitCond unlock];
+ }
+ - (void)waitUntilCompleted {
++    const BOOL _profWc = nm_v2_is_window_server_proc();
++    const uint64_t _wt0 = _profWc ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
++    struct _WcWaitGuard { BOOL on; uint64_t t0; ~_WcWaitGuard() { if (on) nm_prof_add_waitC(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0); } } _wg{_profWc, _wt0};
+     if ([self status] < MTLCommandBufferStatusCommitted) {
+         if (_queue) {
+             [_queue _commitBuffer:self preferInline:YES];
+@@ -23575,6 +24231,16 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+ }
+ 
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
++    if (nm_v2_is_window_server_proc()) {
++        _fxRpCount += 1u;
++        if (!_fxWall0) {
++            _fxWall0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++            _fxCpu0 = nm_prof_tcpu_ns();
++        }
++    } else if (!_fxWall0 && fuxi_cpu_stat_on()) {
++        _fxWall0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        _fxCpu0 = (uint64_t)0;
++    }
+     if (!desc || !_batch) {
+         NMV2_LOCK(self) {
+             _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"renderCommandEncoderWithDescriptor: invalid descriptor or batch");
+@@ -24549,7 +25215,8 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+     // Direct render target attachments ALWAYS record `isWrite = YES` (even with `storeAction=DontCare`)
+     // because SYSMEM clear/draws still physically write the attachment BO!
+     {
+-        std::vector<NMV2CmdPhysAccess> passAccesses;
++        auto &passAccesses = _scratchPassAccesses;
++        passAccesses.clear();
+         for (int i = 0; i < 8; ++i) {
+             if (colorTextures[i]) {
+                 const BOOL writesColor = (!colorTextures[i]->_iosurfaceShadowRoot) ||
+@@ -24579,6 +25246,62 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+         }
+     }
+ 
++    // Scanout UBWC shadow (Path A): seed LINEAR->UBWC if first use or IOSurface seed changed,
++    // and track dirty shadow roots for single end-of-CB A2D UBWC->LINEAR copyback before fence/event.
++    if (nm_v2_scanout_ubwc_shadow_enabled()) {
++        for (int i = 0; i < 8; ++i) {
++            NMV2Texture *ct = colorTextures[i];
++            if (!ct) continue;
++            NMV2Texture *owner = ct->_parentTexture ?: ct;
++            if (!owner->_borrowsRootUbwcShadow || !owner->_iosurfaceRoot) continue;
++            NMV2IoSurfaceRoot *sroot = owner->_iosurfaceRoot;
++            if (sroot->_ubwcShadowRes.token_id == 0 || sroot->_ubwcLinearViewRes.token_id == 0) continue;
++            const uint32_t curSeed = sroot->_iosurface ? IOSurfaceGetSeed(sroot->_iosurface) : 0u;
++            const BOOL alreadyDirtyInCb = (_dirtyUbwcShadowRoots && [_dirtyUbwcShadowRoots indexOfObjectIdenticalTo:sroot] != NSNotFound);
++            BOOL needSeed = NO;
++            os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++            if (!alreadyDirtyInCb && (!sroot->_ubwcShadowValid || sroot->_ubwcLastSeed != curSeed)) {
++                if (rp.colors[i].load_action == NM_LOAD_ACTION_CLEAR &&
++                    rp.render_width == sroot->_width && rp.render_height == sroot->_height) {
++                    sroot->_ubwcShadowValid = YES;
++                    sroot->_ubwcLastSeed = curSeed;
++                } else {
++                    needSeed = YES;
++                }
++            }
++            os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++            if (needSeed) {
++                const int32_t src = nm_v2_batch_blit_copy_texture(
++                    _batch,
++                    sroot->_ubwcLinearViewRes.token_id, sroot->_ubwcLinearViewRes.token_generation,
++                    sroot->_ubwcLinearViewRes.token_kind, sroot->_ubwcLinearViewRes.token_flags,
++                    sroot->_ubwcShadowRes.token_id, sroot->_ubwcShadowRes.token_generation,
++                    sroot->_ubwcShadowRes.token_kind, sroot->_ubwcShadowRes.token_flags,
++                    sroot->_width, sroot->_height);
++                if (src != NM_V2_OK) {
++                    fuxi_ub_log("ubwc shadow seed blit failed rc=%d %ux%u", src, sroot->_width, sroot->_height);
++                    NMV2_LOCK(self) {
++                        if (!_error) _error = nm_make_error(src, @"UBWC scanout shadow seed blit failed");
++                    }
++                    return nil;
++                }
++                os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++                sroot->_ubwcShadowValid = YES;
++                sroot->_ubwcLastSeed = curSeed;
++                os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++                g_nm_ubwc_shadow_seeds.fetch_add(1ULL, std::memory_order_relaxed);
++                _hasGpuCommands = YES;
++            }
++            const BOOL writesColor = (rp.colors[i].store_action != NM_STORE_ACTION_DONT_CARE) ||
++                                     (rp.colors[i].load_action == NM_LOAD_ACTION_CLEAR);
++            if (writesColor && !alreadyDirtyInCb) {
++                if (!_dirtyUbwcShadowRoots) _dirtyUbwcShadowRoots = [[NSMutableArray alloc] init];
++                [_dirtyUbwcShadowRoots addObject:sroot];
++                nm_v2_cb_retain_fast(self, sroot);
++            }
++        }
++    }
++
+     const int32_t rc = (hasVisDesc || hasSepStencil)
+         ? nm_v2_batch_begin_render_pass_mrt_full(
+               _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask,
+@@ -24627,6 +25350,14 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+     for (int i = 0; i < 8; ++i) {
+         enc->_colorAttachments[i] = colorTextures[i];
+         enc->_resolveAttachments[i] = candidateResolveTextures[i];
++        if ((colorTextures[i] && (colorTextures[i]->_iosurface != nullptr || colorTextures[i]->_iosurfaceRoot != nil || colorTextures[i]->_iosurfaceShadowRoot != nil)) ||
++            (candidateResolveTextures[i] && (candidateResolveTextures[i]->_iosurface != nullptr || candidateResolveTextures[i]->_iosurfaceRoot != nil || candidateResolveTextures[i]->_iosurfaceShadowRoot != nil))) {
++            _hasExternalIosurfaceWrite = YES;
++        }
++    }
++    if ((depth0Tex && (depth0Tex->_iosurface != nullptr || depth0Tex->_iosurfaceRoot != nil || depth0Tex->_iosurfaceShadowRoot != nil)) ||
++        (stencil0Tex && (stencil0Tex->_iosurface != nullptr || stencil0Tex->_iosurfaceRoot != nil || stencil0Tex->_iosurfaceShadowRoot != nil))) {
++        _hasExternalIosurfaceWrite = YES;
+     }
+     enc->_depthAttachment = depth0Tex;
+     enc->_stencilAttachment = stencil0Tex;
+@@ -25300,6 +26031,8 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+     }
+     NMV2Texture *s = (NMV2Texture *)sourceTexture;
+     NMV2Texture *d = (NMV2Texture *)destinationTexture;
++    [_cmdBuf _prepareUbwcShadowOf:s write:NO];
++    [_cmdBuf _prepareUbwcShadowOf:d write:YES];
+     if (d->_isImmutableGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+@@ -25935,6 +26668,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+     }
+     NMV2Buffer *s = (NMV2Buffer *)sourceBuffer;
+     NMV2Texture *d = (NMV2Texture *)destinationTexture;
++    [_cmdBuf _prepareUbwcShadowOf:d write:YES];
+     if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
+     if (d->_isImmutableGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+@@ -26480,6 +27214,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+     }
+     NMV2Texture *s = (NMV2Texture *)sourceTexture;
+     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
++    [_cmdBuf _prepareUbwcShadowOf:s write:NO];
+     if (d->_isGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: cannot write GPU read-only destination buffer");
+@@ -29607,20 +30342,15 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+     NmV2ViewportScissorEntry vpEntries[kNMV2MaxViewports]{};
+     NmV2VertexBindingDesc vbBindings[kNMV2MaxVertexBindings]{};
+     uint64_t vbSizes[kNMV2MaxVertexBindings]{};
+-    struct NMV2BindlessRefStorage {
+-        uint64_t stackIds[64];
+-        uint32_t stackGens[64];
+-        uint16_t stackKinds[64];
+-        uint16_t stackFlags[64];
+-        uint8_t stackWrites[64];
+-        uint32_t stackCount = 0u;
+-        std::vector<uint64_t> heapIds;
+-        std::vector<uint32_t> heapGens;
+-        std::vector<uint16_t> heapKinds;
+-        std::vector<uint16_t> heapFlags;
+-        std::vector<uint8_t> heapWrites;
+-    };
+-    NMV2BindlessRefStorage blRefs[2];
++    NMV2BindlessRefStorage *blRefs = nullptr;
++    if (__builtin_expect(!_ownsSlots, 1)) {
++        blRefs = _cmdBuf->_cbBlRefs;
++    } else {
++        if (!_parallelBlRefs) {
++            _parallelBlRefs = std::make_unique<NMV2BindlessRefStorage[]>(2);
++        }
++        blRefs = _parallelBlRefs.get();
++    }
+     uint32_t blCount = 0u;
+ 
+     const BOOL pipelineJustChanged = _pipelineStateDirty;
+@@ -29820,6 +30550,7 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+                                         uint32_t fbFetchMask) -> BOOL {
+             if (blCount >= 2u) return NO;
+             NMV2BindlessRefStorage &rs = blRefs[blCount];
++            rs.reset();
+             // SP_*_BINDLESS_BASE has no bounds register: a shader read of a slot past the slice lands in
+             // whatever the arena packed next (usually the next draw's descriptors). Cover every slot the
+             // shader's reflection names, bound or not, so an unbound one reads the zeroed slice instead.
+@@ -34000,11 +34731,104 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+                 }
+             }
+ 
++            // Optional Path A: persistent UBWC 4.0 shadow keyed by NMV2IoSurfaceRoot (IOSurface identity).
++            // Strictly gated to backboardd + fullscreen + BGRA8 + single-plane + RW RenderTarget
++            // (excludes RO app-layer IOSurfaces composited from other processes).
++            BOOL useUbwcShadow = NO;
++            if (desc.width >= 1080 && desc.height >= 2000) {
++                static std::atomic<uint32_t> sSeen{0};
++                const char *prog = getprogname();
++                if (prog && !strcmp(prog, "backboardd") && sSeen.fetch_add(1u) < 24u)
++                    fuxi_ub_log("ubwc surface %lux%lu on=%d ro=%d mask=%u usage=0x%lx planes=%zu type=%lu mips=%lu samples=%lu fmt=%u bpr=%zu",
++                                (unsigned long)desc.width, (unsigned long)desc.height, nm_v2_scanout_ubwc_shadow_enabled(), wantRo,
++                                root->_gpuAccessMask, (unsigned long)desc.usage, (size_t)planeCount, (unsigned long)desc.textureType,
++                                (unsigned long)desc.mipmapLevelCount, (unsigned long)desc.sampleCount, fmt, (size_t)bpr);
++            }
++            if (nm_v2_scanout_ubwc_shadow_enabled() &&
++                !wantRo &&
++                ((root->_gpuAccessMask & 2u) != 0u) &&
++                ((desc.usage & MTLTextureUsageRenderTarget) != 0u) &&
++                planeCount <= 1 && !bindBiPlanarYCbCr && plane == 0 &&
++                desc.textureType == MTLTextureType2D &&
++                desc.mipmapLevelCount <= 1 && desc.sampleCount <= 1 &&
++                desc.width >= 1080 && desc.height >= 2000 &&
++                (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB)) {
++                os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++                const BOOL alreadyHas = (root->_ubwcShadowRes.token_id != 0 &&
++                                         root->_ubwcLinearViewRes.token_id != 0 &&
++                                         root->_ubwcShadowFmt == fmt);
++                os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++                if (alreadyHas) {
++                    useUbwcShadow = YES;
++                } else if (g_nm_ubwc_shadow_active.load(std::memory_order_relaxed) < kNMV2ScanoutUbwcShadowMaxActive) {
++                    NmA740Ubwc4Layout ubwc{};
++                    if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++                                                     1u, 1u, 1u, &ubwc) == NM_EMIT_OK) {
++                        NmV2ResourceInfo ubwcInfo{};
++                        if (nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, ubwc.total_bo_bytes, 4096,
++                                                             fmt, NM_LAYOUT_UBWC_4,
++                                                             (uint32_t)desc.width, (uint32_t)desc.height,
++                                                             ubwc.pixel_pitch, 0, &ubwcInfo) == NM_V2_OK &&
++                            ubwcInfo.token_id != 0) {
++                            os_unfair_lock_lock(&g_nm_ubwc_shadow_lock);
++                            if (root->_ubwcShadowRes.token_id == 0) {
++                                root->_ubwcShadowRes = ubwcInfo;
++                                root->_ubwcLinearViewRes = activeInfo; // Root takes ownership of the linear view
++                                root->_ubwcShadowPitch = ubwc.pixel_pitch;
++                                root->_ubwcShadowBytes = ubwc.total_bo_bytes;
++                                root->_ubwcShadowFmt = fmt;
++                                root->_ubwcLastSeed = IOSurfaceGetSeed(iosurface);
++                                root->_ubwcShadowValid = NO;
++                                g_nm_ubwc_shadow_active.fetch_add(1u, std::memory_order_relaxed);
++                                activeInfo = NmV2ResourceInfo{}; // Transferred to root->_ubwcLinearViewRes
++                                useUbwcShadow = YES;
++                            } else {
++                                useUbwcShadow = (root->_ubwcShadowFmt == fmt && root->_ubwcLinearViewRes.token_id != 0);
++                                if (!useUbwcShadow) fuxi_ub_log("ubwc shadow bypassed: fmt %u on a surface shadowed as %u", fmt, root->_ubwcShadowFmt);
++                            }
++                            os_unfair_lock_unlock(&g_nm_ubwc_shadow_lock);
++                            if (activeInfo.token_id != 0) {
++                                // Lost race: destroy duplicate UBWC BO; keep or destroy activeInfo below.
++                                nm_v2_resource_destroy(st->_dev, ubwcInfo.token_id, ubwcInfo.token_generation,
++                                                       ubwcInfo.token_kind, ubwcInfo.token_flags);
++                            }
++                        } else {
++                            g_nm_ubwc_shadow_fallbacks.fetch_add(1ULL, std::memory_order_relaxed);
++                        }
++                    } else {
++                        g_nm_ubwc_shadow_fallbacks.fetch_add(1ULL, std::memory_order_relaxed);
++                    }
++                } else {
++                    g_nm_ubwc_shadow_fallbacks.fetch_add(1ULL, std::memory_order_relaxed);
++                }
++                if (useUbwcShadow) {
++                    if (activeInfo.token_id != 0) {
++                        nm_v2_resource_destroy(st->_dev, activeInfo.token_id, activeInfo.token_generation,
++                                               activeInfo.token_kind, activeInfo.token_flags);
++                        activeInfo = NmV2ResourceInfo{};
++                    }
++                    g_nm_ubwc_shadow_hits.fetch_add(1ULL, std::memory_order_relaxed);
++                }
++                nm_v2_ubwc_shadow_maybe_log();
++            }
++
+             st->_diagDirectIoSurfaceImports.fetch_add(1ULL, std::memory_order_relaxed);
+             NMV2Texture *tex = [[NMV2Texture alloc] init];
+             tex->_device = (id<MTLDevice>)self;
+             tex->_backendBox = st->_backendBox;
+-            tex->_res = activeInfo;
++            if (useUbwcShadow) {
++                tex->_res = root->_ubwcShadowRes;
++                tex->_layout = NM_LAYOUT_UBWC_4;
++                tex->_borrowsRootUbwcShadow = YES;
++                tex->_bytesPerRow = root->_ubwcShadowPitch;
++                tex->_bytesPerImage = (NSUInteger)root->_ubwcShadowBytes;
++                tex->_bufferOffset = 0;
++            } else {
++                tex->_res = activeInfo;
++                tex->_bytesPerRow = bpr;
++                tex->_bytesPerImage = (NSUInteger)planeBytes;
++                tex->_bufferOffset = (NSUInteger)planeOffsetFromPage;
++            }
+             tex->_iosurfaceRoot = root;
+             tex->_physRange = p0PhysRange;
+             tex->_plane1PhysRange = p1PhysRange;
+@@ -34014,10 +34838,7 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+             CFRetain(iosurface);
+             tex->_iosurface = iosurface;
+             tex->_iosurfacePlane = plane;
+-            tex->_bytesPerRow = bpr;
+             tex->_plane1BytesPerRow = plane1Bpr;
+-            tex->_bytesPerImage = (NSUInteger)planeBytes;
+-            tex->_bufferOffset = (NSUInteger)planeOffsetFromPage;
+             tex->_nmPixelFormat = fmt;
+             tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
+             nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+@@ -34638,6 +35459,8 @@ - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *
+     nm_v2_default_gpu_priorities(st && st->_useRealtimeExecutors, &fgPrio, &bgPrio);
+     q->_gpuPriority = fgPrio;
+     q->_bgPriority = bgPrio;
++    nm_v2_ios17_install_ca_pacing();
++    nm_v2_ws_register_queue(q);
+     return q;
+ }
+ 
+@@ -37277,6 +38100,9 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+ 
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                                              error:(NSError **)error {
++    const BOOL _profPso = nm_v2_is_window_server_proc();
++    const uint64_t _pt0 = _profPso ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
++    struct _PsoGuard { BOOL on; uint64_t t0; ~_PsoGuard() { if (on) nm_prof_add_pso(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0); } } _pg{_profPso, _pt0};
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev) {
+         if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"device unavailable");
+@@ -38854,6 +39680,7 @@ static Class nm_v2_metal_device_class(void) {
+     return deviceCls;
+ }
+ 
++extern "C" void fuxi_nm_render_server_setup(void);
+ @implementation NativeAdrenoMetalDevice
+ 
+ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+@@ -38872,6 +39699,7 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+     if (!port || !nm_check_publish_marker()) {
+         return nil;
+     }
++    fuxi_nm_render_server_setup();   // fuxi: 8-bit framebuffer (RGhA goes through the slow, grey CPU copy)
+     NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:port];
+     if (!state) {
+         return nil;

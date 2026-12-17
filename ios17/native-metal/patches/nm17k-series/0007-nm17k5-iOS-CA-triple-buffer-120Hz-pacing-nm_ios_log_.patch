@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fuxi <fuxi@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:18:45 +0900
+Subject: [PATCH 7/8] nm17k5: iOS CA triple-buffer/120Hz pacing,
+ nm_ios_log_error_row, and f3cfc3e metallib URL fix
+
+---
+ .../NativeAdrenoMetalV2.mm                    | 36 ++++++++++++++++---
+ 1 file changed, 32 insertions(+), 4 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 9b490bc..4fba76a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1411,6 +1411,9 @@ static void nm_v2_diag_logf(const char *fmt, ...) {
+ // Unified-log channel for driver refusals and errors. Unlike stderr and NATIVE_METAL_DIAG_LOG it is
+ // readable for sandboxed clients too (iconservicesagent, WebKit's GPU process, apps):
+ //   log show --predicate 'subsystem == "org.unixnu.nativemetal"'
++#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
++extern "C" void nm_ios_log_error_row(const char *msg);
++#endif
+ static os_log_t nm_v2_os_log(void) {
+     static os_log_t sLog = OS_LOG_DEFAULT;
+     static dispatch_once_t sOnce;
+@@ -1432,6 +1435,9 @@ static void nm_v2_oslog_err(const char *fmt, ...) {
+     if (n <= 0) return;
+     // Driver messages carry formats, sizes, selectors and error text only, so they are public.
+     os_log(nm_v2_os_log(), "nmv2-err #%u: %{public}s", seq, msg);
++#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
++    nm_ios_log_error_row(msg);
++#endif
+ }
+ 
+ // Log each distinct (code, message) error once per process, so a refusal is visible even when the
+@@ -2634,12 +2640,27 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
+ static void nm_v2_ws_register_queue(id queue);
+ static void nm_v2_ws_drain_pending_submits(void);
+ 
+-__attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
++static std::atomic<bool> gNmCaPacingInstalled{false};
++static void nm_v2_install_ca_pacing_once(void) {
+     const char *prog = getprogname();
++#if TARGET_OS_IPHONE
++    if (!prog || (strcmp(prog, "WindowServer") != 0 && strcmp(prog, "backboardd") != 0)) return;
++#else
+     if (!prog || strcmp(prog, "WindowServer") != 0) return;
++#endif
++    if (!objc_getClass("CAWindowServerDisplay")) return;
++    bool expected = false;
++    if (!gNmCaPacingInstalled.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
+ 
+-    // 1. ca-triple-buffer=1 -> CA_FORCE_TRIPLE_BUFFERED_LATENCY
+-    if (nm_v2_bootarg_set("ca-triple-buffer=1")) {
++    // 1. ca-triple-buffer -> CA_FORCE_TRIPLE_BUFFERED_LATENCY (iOS default ON unless ca-triple-buffer=0)
++#if TARGET_OS_IPHONE
++    const BOOL wantTriple = !nm_v2_bootarg_set("ca-triple-buffer=0");
++    const BOOL wantFreeWakeup = !nm_v2_bootarg_set("ca-free-wakeup=0");
++#else
++    const BOOL wantTriple = nm_v2_bootarg_set("ca-triple-buffer=1");
++    const BOOL wantFreeWakeup = nm_v2_bootarg_set("ca-free-wakeup=1");
++#endif
++    if (wantTriple) {
+         auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
+         auto optionName = reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
+         unsigned index = ~0u;
+@@ -2664,7 +2685,7 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
+     }
+ 
+     // 2. ca-free-wakeup=1 -> CAWindowServerDisplay nextWakeupTime / beginExternalUpdate hook
+-    if (nm_v2_bootarg_set("ca-free-wakeup=1")) {
++    if (wantFreeWakeup) {
+         char args[2048] = {};
+         size_t sz = sizeof(args) - 1;
+         unsigned hz = 120u;
+@@ -2742,6 +2763,9 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
+         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup on (%.2f ms, hz=%u)", refresh * 1e3, hz);
+     }
+ }
++__attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
++    nm_v2_install_ca_pacing_once();
++}
+ static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
+     return 64ULL * 1024ULL * 1024ULL;
+ }
+@@ -39476,6 +39500,7 @@ - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *
+         }
+     }
+     q->_maxCommandBufferCount = 64;
++    nm_v2_install_ca_pacing_once();
+     uint32_t fgPrio = 1u, bgPrio = 3u;
+     nm_v2_default_gpu_priorities_for_chip(st && st->_useRealtimeExecutors,
+                                           nm_v2_state_chip_id(st), &fgPrio, &bgPrio);
+@@ -39724,6 +39749,9 @@ - (id)newPipelineLibraryWithFilePath:(NSString *)filepath error:(NSError **)erro
+         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
+         return nil;
+     }
++    if (!url.scheme && !url.host && !url.baseURL && [url.path hasPrefix:@"/"]) {
++        url = [NSURL fileURLWithPath:url.path isDirectory:NO];
++    }
+     NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
+     if (!data && url.isFileURL && url.path.length > 0) {
+         data = nm_v2_mmap_read_file(url.path.UTF8String);

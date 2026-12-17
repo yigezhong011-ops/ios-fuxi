@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fuxi <fuxi@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:31:22 +0900
+Subject: [PATCH 8/8] nm17k5+: log backboardd CA pacing status once via
+ nm_ios_log_error_row after IOServiceOpen
+
+---
+ .../NativeAdrenoMetalV2.mm                    | 24 +++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 4fba76a..c867252 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2641,6 +2641,8 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
+ static void nm_v2_ws_drain_pending_submits(void);
+ 
+ static std::atomic<bool> gNmCaPacingInstalled{false};
++static std::atomic<uint32_t> gNmPacingLogTriple{0u}, gNmPacingLogWakeup{0u}, gNmPacingLogHz{120u};
++static std::atomic<bool> gNmPacingLogged{false};
+ static void nm_v2_install_ca_pacing_once(void) {
+     const char *prog = getprogname();
+ #if TARGET_OS_IPHONE
+@@ -2678,6 +2680,7 @@ static void nm_v2_install_ca_pacing_once(void) {
+             gNmCaTripleBufOptIdx = index;
+             const bool wantTriple = (access("/tmp/nm_disable_triple_buf", F_OK) != 0);
+             setOption(index, wantTriple);
++            gNmPacingLogTriple.store(wantTriple ? 1u : 0u, std::memory_order_relaxed);
+             gNmCaTripleBufCur.store(wantTriple, std::memory_order_relaxed);
+         }
+         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: CA_FORCE_TRIPLE_BUFFERED_LATENCY %{public}s (option %u)",
+@@ -2760,9 +2763,27 @@ static void nm_v2_install_ca_pacing_once(void) {
+             if (now < due) return due < grid ? due : grid;
+             return now > ahead ? now : ahead;
+         }));
++        gNmPacingLogWakeup.store(1u, std::memory_order_relaxed);
++        gNmPacingLogHz.store(hz, std::memory_order_relaxed);
+         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup on (%.2f ms, hz=%u)", refresh * 1e3, hz);
+     }
+ }
++#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
++static void nm_v2_ios_log_pacing_once(void) {
++    if (!gNmCaPacingInstalled.load(std::memory_order_acquire)) return;
++    const char *prog = getprogname();
++    if (!prog || strcmp(prog, "backboardd") != 0) return;
++    bool exp = false;
++    if (!gNmPacingLogged.compare_exchange_strong(exp, true, std::memory_order_acq_rel)) return;
++    char pline[64];
++    snprintf(pline, sizeof(pline), "pacing triple=%u wakeup=%u finish=%u hz=%u",
++             gNmPacingLogTriple.load(std::memory_order_relaxed),
++             gNmPacingLogWakeup.load(std::memory_order_relaxed),
++             gNmWsFinishHooked.load(std::memory_order_relaxed) ? 1u : 0u,
++             gNmPacingLogHz.load(std::memory_order_relaxed));
++    nm_ios_log_error_row(pline);
++}
++#endif
+ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
+     nm_v2_install_ca_pacing_once();
+ }
+@@ -39501,6 +39522,9 @@ - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *
+     }
+     q->_maxCommandBufferCount = 64;
+     nm_v2_install_ca_pacing_once();
++#if TARGET_OS_IPHONE && !defined(NM_V2_HOST_TEST)
++    nm_v2_ios_log_pacing_once();
++#endif
+     uint32_t fgPrio = 1u, bgPrio = 3u;
+     nm_v2_default_gpu_priorities_for_chip(st && st->_useRealtimeExecutors,
+                                           nm_v2_state_chip_id(st), &fgPrio, &bgPrio);

@@ -1,0 +1,44 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 5d5ecf7..25c8f08 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1831,6 +1831,7 @@ static inline void nm_v2_ubwc_shadow_maybe_log(void) {
+     BOOL _chargedToIdleBudget;
+     BOOL _destroyInFlight;
+     BOOL _isNoCopyReservation;
++    BOOL _isBiplanarYcbcr; // Cached at root creation to avoid per-CB IOSurfaceGetPlaneCount/PixelFormat calls
+     std::atomic<bool> _cpuMappedDirectly; // True if ever wrapped in MTLBuffer/bytesNoCopy -> disable P0-B1 cpu_tag skip
+ }
+ @end
+@@ -6145,6 +6146,7 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
+         pending->_state = NMV2IoSurfaceRootStateImporting;
+         CFRetain(iosurface);
+         pending->_iosurface = iosurface;
++        pending->_isBiplanarYcbcr = nm_v2_iosurface_is_biplanar_ycbcr(iosurface);
+         [_liveIoSurfaceRoots addObject:pending];
+         NSMutableArray<NMV2NoCopyImportRoot *> *iosDraining = nil;
+         for (NMV2NoCopyImportRoot *nc in _liveNoCopyRoots) {
+@@ -7763,11 +7765,10 @@ nmv2_ios_root_unlocked:
+     [_ioSurfaceRootCond lock];
+     for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
+         if (!r || r->_isNoCopyReservation || !r->_iosurface || r->_res.token_id == 0ULL) continue;
+-        if (r->_state != NMV2IoSurfaceRootStateActive && r->_state != NMV2IoSurfaceRootStateIdle) {
++        if (r->_state != NMV2IoSurfaceRootStateActive) {
+             continue;
+         }
+-        if (r->_cpuMappedDirectly.load(std::memory_order_acquire) ||
+-            nm_v2_iosurface_is_biplanar_ycbcr(r->_iosurface)) {
++        if (r->_cpuMappedDirectly.load(std::memory_order_acquire) || r->_isBiplanarYcbcr) {
+             continue;
+         }
+         NmV2ImportSeed entry{};
+@@ -22995,7 +22996,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     }
+ 
+     if (!hasExistingError && st && st->_dev && _batch &&
+-        (tailExplicitShadowSyncs.count > 0 || !tailDirectAccesses.empty())) {
++        (tailExplicitShadowSyncs.count > 0 ||
++         (!tailDirectAccesses.empty() && st->_liveShadowRootCount.load(std::memory_order_acquire) > 0u))) {
+         BOOL faulted = NO;
+         if (![st _acquireShadowReservationsForEntries:tailExplicitShadowSyncs
+                                        directAccesses:tailDirectAccesses
