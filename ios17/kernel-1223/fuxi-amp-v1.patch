@@ -1,0 +1,104 @@
+SM8550 (fuxi): schedule the A510 cores as an E cluster and the other five as a P cluster (Edge).
+From UniXNU-sheng zzyf-sheng-amp.patch and UniXNU-nuwa sheng-edge-matrix.patch, on xnu-10063. Needs armcpu-edge=1.
+
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1112,7 +1112,30 @@
+ 	queue_init(&clutch_bucket->scb_thread_timeshare_queue);
+ }
+ 
++#if CONFIG_SCHED_EDGE
+ /*
++ * fuxi, after UniXNU-sheng (zzyf-sheng-amp): no performance controller recommends clusters here, so a thread
++ * group starts with its fixed priority to default buckets on the first P cluster and its utility and
++ * background buckets on the boot cluster.
++ */
++static uint32_t
++sched_edge_default_preferred_cluster(sched_bucket_t bucket)
++{
++	if (bucket >= TH_BUCKET_SHARE_UT) {
++		return pset0.pset_cluster_id;
++	}
++	/* The first pset of a cluster takes the cluster ID. */
++	const ml_topology_info_t *topology = ml_get_topology_info();
++	for (unsigned int i = 0; i < topology->num_clusters; i++) {
++		if (topology->clusters[i].cluster_type == CLUSTER_TYPE_P) {
++			return (uint32_t)topology->clusters[i].cluster_id;
++		}
++	}
++	return pset0.pset_cluster_id;
++}
++#endif /* CONFIG_SCHED_EDGE */
++
++/*
+  * sched_clutch_bucket_group_init()
+  *
+  * Initializer for clutch bucket groups.
+@@ -1135,7 +1158,11 @@
+ 
+ 	os_atomic_store(&clutch_bucket_group->scbg_timeshare_tick, 0, relaxed);
+ 	os_atomic_store(&clutch_bucket_group->scbg_pri_shift, INT8_MAX, relaxed);
++#if CONFIG_SCHED_EDGE
++	os_atomic_store(&clutch_bucket_group->scbg_preferred_cluster, sched_edge_default_preferred_cluster(bucket), relaxed);
++#else /* CONFIG_SCHED_EDGE */
+ 	os_atomic_store(&clutch_bucket_group->scbg_preferred_cluster, pset0.pset_cluster_id, relaxed);
++#endif /* CONFIG_SCHED_EDGE */
+ 	/*
+ 	 * All thread groups should be initialized to be interactive; this allows the newly launched
+ 	 * thread groups to fairly compete with already running thread groups.
+@@ -1207,7 +1234,12 @@
+ static uint32_t
+ sched_edge_clutch_bucket_group_preferred_cluster(sched_clutch_bucket_group_t clutch_bucket_group)
+ {
+-	return os_atomic_load(&clutch_bucket_group->scbg_preferred_cluster, relaxed);
++	uint32_t cluster_id = os_atomic_load(&clutch_bucket_group->scbg_preferred_cluster, relaxed);
++	/* fuxi: the P pset exists only once its first core registers; until then threads run on the boot pset */
++	if (os_atomic_load(&pset_array[cluster_id], acquire) == PROCESSOR_SET_NULL) {
++		return pset0.pset_cluster_id;
++	}
++	return cluster_id;
+ }
+ 
+ static uint32_t
+@@ -4865,15 +4897,15 @@
+ 				bitmap_set(src_pset->native_psets, dst_cluster_id);
+ 				sched_edge_config_set(src_cluster_id, dst_cluster_id, (sched_clutch_edge){.sce_migration_weight = 0, .sce_migration_allowed = 1, .sce_steal_allowed = 1});
+ 			} else if ((src_pset->pset_type == CLUSTER_TYPE_P) && (dst_pset->pset_type == CLUSTER_TYPE_E)) {
+-				/* P->E edge config */
++				/* P->E edge config; fuxi: closed, so P threads neither spill to nor get stolen by the slow E cores */
+ 				bitmap_set(src_pset->foreign_psets, dst_cluster_id);
+ 				bitmap_clear(src_pset->native_psets, dst_cluster_id);
+-				sched_edge_config_set(src_cluster_id, dst_cluster_id, (sched_clutch_edge){.sce_migration_weight = 64, .sce_migration_allowed = 1, .sce_steal_allowed = 1});
++				sched_edge_config_set(src_cluster_id, dst_cluster_id, (sched_clutch_edge){.sce_migration_weight = 0, .sce_migration_allowed = 0, .sce_steal_allowed = 0});
+ 			} else {
+-				/* E->P edge config */
++				/* E->P edge config; fuxi: an idle P core may steal E work, as no controller moves thread groups */
+ 				bitmap_set(src_pset->foreign_psets, dst_cluster_id);
+ 				bitmap_clear(src_pset->native_psets, dst_cluster_id);
+-				sched_edge_config_set(src_cluster_id, dst_cluster_id, (sched_clutch_edge){.sce_migration_weight = 0, .sce_migration_allowed = 0, .sce_steal_allowed = 0});
++				sched_edge_config_set(src_cluster_id, dst_cluster_id, (sched_clutch_edge){.sce_migration_weight = 64, .sce_migration_allowed = 0, .sce_steal_allowed = 1});
+ 			}
+ 			bool clusters_local = (ml_get_die_id(src_cluster_id) == ml_get_die_id(dst_cluster_id));
+ 			if (clusters_local) {
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -26,6 +26,8 @@
+ #define __ARM_VFP__               4
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
++/* fuxi: the device tree marks the A510 cores as an E cluster and the rest as a P cluster, scheduled by Edge. */
++#define __ARM_AMP__               1
+ /* user-va-39bit.patch: no subpage L1, so the 4K granule uses T0SZ/T1SZ 25 (39-bit VA): arm64e user code
+  * (Swift/objc FAST_DATA_MASK 0x7ffffffff8) expects the PAC field to start at bit 39 as on iOS. */
+ #undef __ARM64_PMAP_SUBPAGE_L1__
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -135,7 +135,7 @@
+ 
+ #define MAX_L2_CLINE                   6
+ #define MAX_CPUS                       8 /* sheng: SM8550 has eight cores */
+-#define MAX_CPU_CLUSTERS               1
++#define MAX_CPU_CLUSTERS               2 /* fuxi: E (A510) and P */
+ 
+ #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
+ #endif  /* ARM64_BOARD_CONFIG_BCM2837 */

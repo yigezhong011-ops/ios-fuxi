@@ -1,0 +1,96 @@
+diff -urN -x k keep/src-amp13/before/FuxiSpuClient.cpp keep/src-amp13/after/FuxiSpuClient.cpp
+--- keep/src-amp13/before/FuxiSpuClient.cpp	2026-12-23 20:44:24
++++ keep/src-amp13/after/FuxiSpuClient.cpp	2026-12-23 21:28:29
+@@ -8,6 +8,7 @@
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOLib.h>
+ #include <sys/proc.h>
++#include <pexpert/pexpert.h>
+ 
+ extern "C" void fuxi_sensors_hid_orientation_replay(void);
+ extern "C" int fuxi_sensors_hid_orientation_last(uint8_t reply[9]);
+@@ -20,12 +21,49 @@
+ extern "C" void fuxi_sensors_light(uint32_t out[2]);
+ extern "C" uid_t kauth_getuid(void);
+ 
++// iOS 17: CoreBrightness (-[CBABModuleiOS addHIDServiceClient:]) looks the light service's registry ID up with
++// IOServiceGetMatchingService and drops the service when nothing is found, and a virtual HID service has no registry entry.
++// Selector 8 (fuxisensors bit 256) registers plain nodes with the IDs fuxi-sensord names; the struct is never instantiated.
++struct FuxiEntryID : public IOService {
++    bool take(uint64_t id) {
++        uint64_t *words = reinterpret_cast<uint64_t *>(reserved);   // IORegistryEntry::ExpansionData: fLock, fRegistryEntryID
++        if (!words || words[1]) return false;                       // attach() gives an ID only when there is none
++        words[1] = id;
++        return true;
++    }
++};
++enum {kAlsNodes = 8};
++
+ class FuxiSpuClient : public IOUserClient {
+     OSDeclareDefaultStructors(FuxiSpuClient)
+ public:
+     uint32_t demand;
++    IOService *nodes[kAlsNodes];
++    void dropNodes() {
++        for (IOService *&n : nodes) if (n) {n->terminate(); n->release(); n = nullptr;}
++    }
++    IOReturn makeNodes(uint64_t first) {
++        unsigned bits = 0, up = 0;
++        if (!PE_parse_boot_argn("fuxisensors", &bits, sizeof bits) || !(bits & 256)) return kIOReturnUnsupported;
++        if (first >> 36 == 0) return kIOReturnBadArgument;          // never near the kernel's own IDs (from 1 << 32)
++        IOService *provider = getProvider();
++        if (!provider) return kIOReturnNotAttached;
++        dropNodes();
++        for (unsigned i = 0; i < kAlsNodes; ++i) {
++            IOService *n = OSTypeAlloc(IOService);
++            if (!n) break;
++            if (!n->init() || !static_cast<FuxiEntryID *>(n)->take(first + i) || !n->attach(provider)) {n->release(); break;}
++            n->setName("fuxi-als");
++            n->registerService();
++            nodes[i] = n; ++up;
++        }
++        printf("[fuxi-spu] als nodes %u from %#llx, first is %#llx\n", up, (unsigned long long)first,
++               nodes[0] ? (unsigned long long)nodes[0]->getRegistryEntryID() : 0ull);
++        return up == kAlsNodes ? kIOReturnSuccess : kIOReturnNoResources;
++    }
+     IOReturn clientClose() override {
+         if (demand) {demand = 0; fuxi_sensors_compass_demand(0);}
++        dropNodes();
+         terminate();
+         return kIOReturnSuccess;
+     }
+@@ -33,7 +71,7 @@
+         uint32_t word = 0;
+         if (args->structureInput) memcpy(&word, args->structureInput, args->structureInputSize < 4 ? args->structureInputSize : 4);
+         const uint32_t room = args->structureOutput ? args->structureOutputSize : 0;
+-        if (selector == 7) {
++        if (selector == 7 || selector == 8) {
+             args->scalarOutputCount = 0;
+             // iOS 17: BlueTool starts the daemon as a normal user, so its signed entitlement counts as well
+             if (kauth_getuid() != 0) {
+@@ -41,6 +79,13 @@
+                 const bool ok = held == kOSBooleanTrue;
+                 OSSafeReleaseNULL(held);
+                 if (!ok) return kIOReturnNotPrivileged;
++            }
++            if (selector == 8) {
++                uint64_t first = 0;
++                args->structureOutputSize = 0;
++                if (args->structureInputSize != 8 || !args->structureInput) return kIOReturnBadArgument;
++                memcpy(&first, args->structureInput, sizeof first);
++                return makeNodes(first);
+             }
+             if (args->structureInputSize != 8 || !args->structureInput || !args->structureOutput || room < 16 + sizeof(fuxi_compass_sample))
+                 return kIOReturnBadArgument;
+diff -urN -x k keep/src-amp13/before/fuxi_sensors.c keep/src-amp13/after/fuxi_sensors.c
+--- keep/src-amp13/before/fuxi_sensors.c	2026-12-23 19:35:55
++++ keep/src-amp13/after/fuxi_sensors.c	2026-12-23 21:28:29
+@@ -555,7 +555,7 @@
+     gConfig.compass = (mode == 3u && compass) ? 1u : 0u;
+     const uint32_t cmode = read_u32_cfg("fuxisensorscompassmode", "fuxi,sensors-compass-mode", SNS_COMPASS_MODE_FUSION);
+     gConfig.compass_mode = (cmode == SNS_COMPASS_MODE_ROTV) ? SNS_COMPASS_MODE_ROTV : SNS_COMPASS_MODE_FUSION;
+-    gConfig.list = (raw & 256u) ? 2u : list; /* 2: bounded GNSS diagnostic */
++    gConfig.list = list; /* fuxi amp13: bit 256 is the ambient light node (FuxiSpuClient.cpp) */
+     gConfig.log = log_level;
+     gConfig.motion_hz = motion_hz;
+     gConfig.als_permille = read_u32_cfg("fuxisensorsalsscale", "fuxi,sensors-als-scale", 1000u);

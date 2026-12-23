@@ -1,0 +1,59 @@
+diff -urN -x k keep/src-amp14/before/FuxiSensorsHidLog.c keep/src-amp14/after/FuxiSensorsHidLog.c
+--- keep/src-amp14/before/FuxiSensorsHidLog.c	2026-12-23 19:07:07
++++ keep/src-amp14/after/FuxiSensorsHidLog.c	2026-12-23 21:45:45
+@@ -175,6 +175,7 @@
+     out[0] = (uint32_t)(gLast[FUXI_SENSOR_LIGHT][0] > 0 ? gLast[FUXI_SENSOR_LIGHT][0] : 0);
+     out[1] = gCount[FUXI_SENSOR_LIGHT];
+ }
++uint32_t fuxi_sensors_near(void) {return (gCount[FUXI_SENSOR_PROXIMITY] ? 1u << 31 : 0u) | (gLast[FUXI_SENSOR_PROXIMITY][0] ? 1u : 0u);}
+ void fuxi_sensors_hid_dispatch_compass(uint64_t timestamp, const uint8_t report[88]) {(void)timestamp; (void)report;}
+ void fuxi_sensors_hid_counts(uint32_t *dispatched, uint32_t *unbound, uint32_t *restamped)
+ {
+diff -urN -x k keep/src-amp14/before/FuxiSpuClient.cpp keep/src-amp14/after/FuxiSpuClient.cpp
+--- keep/src-amp14/before/FuxiSpuClient.cpp	2026-12-23 21:28:29
++++ keep/src-amp14/after/FuxiSpuClient.cpp	2026-12-23 21:45:45
+@@ -19,6 +19,7 @@
+ extern "C" uint32_t fuxi_compass_ring_read(uint32_t *cursor, struct fuxi_compass_sample *out, uint32_t max);
+ extern "C" void fuxi_sensors_compass_demand(uint32_t interval_us);
+ extern "C" void fuxi_sensors_light(uint32_t out[2]);
++extern "C" uint32_t fuxi_sensors_near(void);   // bit 31: a proximity sample came, bit 0: near
+ extern "C" uid_t kauth_getuid(void);
+ 
+ // iOS 17: CoreBrightness (-[CBABModuleiOS addHIDServiceClient:]) looks the light service's registry ID up with
+@@ -95,6 +96,12 @@
+             out[0] = in[1];
+             out[1] = fuxi_compass_ring_read(&out[0], (fuxi_compass_sample *)(void *)(out + 4), (room - 16) / (uint32_t)sizeof(fuxi_compass_sample));
+             fuxi_sensors_light(out + 2);
++            static int prox = -1;   // fuxisensors bit 16: bits 30 (valid) and 31 (near) of the light level carry proximity
++            if (prox < 0) {unsigned bits = 0; prox = PE_parse_boot_argn("fuxisensors", &bits, sizeof bits) && (bits & 16);}
++            if (prox) {
++                const uint32_t near = fuxi_sensors_near();
++                out[2] = (out[2] & 0x3fffffffu) | (near >> 31) << 30 | (near & 1u) << 31;
++            }
+             args->structureOutputSize = 16 + out[1] * (uint32_t)sizeof(fuxi_compass_sample);
+             return kIOReturnSuccess;
+         }
+diff -urN -x k keep/src-amp14/before/HidInputProbe.cpp keep/src-amp14/after/HidInputProbe.cpp
+--- keep/src-amp14/before/HidInputProbe.cpp	2026-12-23 19:07:07
++++ keep/src-amp14/after/HidInputProbe.cpp	2026-12-23 21:45:45
+@@ -44,7 +44,7 @@
+ }
+ static void publishSensors(IOService *resource) {
+     const unsigned bits = sensorBits();
+-    const unsigned mask = 0x17 | ((bits & 8) ? 0x40 : 0);   // accel, gyro, mag, proximity; orientation only with bit 3
++    const unsigned mask = ((bits & 24) == 24 ? 0x07 : 0x17) | ((bits & 8) ? 0x40 : 0);   // bit 16: proximity comes from fuxi-sensord   // accel, gyro, mag, proximity; orientation only with bit 3
+     if (char *xml = (char *)IOMallocData(8192)) {
+         OSString *err = nullptr;
+         OSObject *o = sns_hid_personalities(mask, xml, 8192) ? OSUnserializeXML(xml, &err) : nullptr;
+diff -urN -x k keep/src-amp14/before/fuxi_sensors.c keep/src-amp14/after/fuxi_sensors.c
+--- keep/src-amp14/before/fuxi_sensors.c	2026-12-23 21:28:29
++++ keep/src-amp14/after/fuxi_sensors.c	2026-12-23 21:45:45
+@@ -531,7 +531,7 @@
+     const uint32_t mode = raw & 3u;
+     const uint32_t rpc = (raw >> 2) & 1u;
+     const uint32_t orient = (raw >> 3) & 1u;
+-    const uint32_t list = (raw >> 4) & 1u;
++    const uint32_t list = 0u;   /* fuxi amp14: bit 16 sends proximity through fuxi-sensord (FuxiSpuClient.cpp) */
+     const uint32_t force_motion = (raw >> 5) & 1u;
+     const uint32_t compass = (raw >> 6) & 1u;
+     const uint32_t als = (raw >> 7) & 1u;

@@ -1,0 +1,335 @@
+--- keep/src-amp12/before/FuxiHaptics.cpp	2026-12-23 19:26:39
++++ ws/device/package/FuxiHaptics.cpp	2026-12-23 19:26:39
+@@ -274,6 +274,7 @@
+     int mode = 0;   /* iOS 17: off unless asked for */
+     PE_parse_boot_argn("haptics", &mode, sizeof(mode));
+     PE_parse_boot_argn("torch", &gTorchMode, sizeof(gTorchMode));
++    if (mode > 0) {if (mode & 4) gTorchMode = 1; mode &= 3;}   /* haptics=6: haptics 2 + torch, the argument string is full */
+     if (mode <= 0 && gTorchMode <= 0) {
+         native_haptics_stats[0] = 0;
+         return;
+--- keep/src-amp12/before/HidInputProbe.cpp	2026-12-23 19:07:07
++++ ws/device/package/HidInputProbe.cpp	2026-12-23 19:07:07
+@@ -17,6 +17,60 @@
+ extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
+ extern "C" IOService *native_hid_input_allocate(void);
+ extern "C" IOService *native_hid_touch_allocate(void);
++// fuxi amp12: the ADSP sensors (fuxisensors=N, default 0). bits 0-1 mode, 4 file service, 8 orientation, 64 compass, 128 light.
++#include <libkern/c++/OSUnserialize.h>
++extern "C" void fuxi_spu_client_static_init(void) __asm__("__GLOBAL__sub_I_FuxiSpuClient.cpp");
++extern "C" IOService *native_hid_sensor_allocate(int kind);
++extern "C" uint32_t sns_hid_personalities(uint32_t mask, char *out, uint32_t capacity);
++extern "C" void fuxi_sensors_start(void);
++extern "C" int fuxi_sns_qrtr_ready(void);
++static unsigned sensorBits(void) {unsigned v = 0; return PE_parse_boot_argn("fuxisensors", &v, sizeof v) ? v : 0;}
++static void sensorsThread(void *, wait_result_t) {
++    for (int i = 0; i < 600 && !fuxi_sns_qrtr_ready(); ++i) IOSleep(100);
++    fuxi_sensors_start();
++    thread_terminate(current_thread());
++}
++static bool sensorHasDriver(IORegistryEntry *parent, unsigned depth) {
++    OSIterator *it = depth ? parent->getChildIterator(gIOServicePlane) : nullptr;
++    bool found = false;
++    while (it && !found) {
++        OSObject *child = it->getNextObject();
++        if (!child) break;
++        IORegistryEntry *entry = OSDynamicCast(IORegistryEntry, child);
++        if (entry) found = entry->metaCast("IOHIDEventDriver") || sensorHasDriver(entry, depth - 1);
++    }
++    OSSafeReleaseNULL(it);
++    return found;
++}
++static void publishSensors(IOService *resource) {
++    const unsigned bits = sensorBits();
++    const unsigned mask = 0x17 | ((bits & 8) ? 0x40 : 0);   // accel, gyro, mag, proximity; orientation only with bit 3
++    if (char *xml = (char *)IOMallocData(8192)) {
++        OSString *err = nullptr;
++        OSObject *o = sns_hid_personalities(mask, xml, 8192) ? OSUnserializeXML(xml, &err) : nullptr;
++        OSArray *a = OSDynamicCast(OSArray, o);
++        const bool added = a && gIOCatalogue->addDrivers(a, true);
++        printf("[sensors] personalities %u added %d %s\n", a ? a->getCount() : 0, added, err ? err->getCStringNoCopy() : "");
++        OSSafeReleaseNULL(o); OSSafeReleaseNULL(err);
++        IOFreeData(xml, 8192);
++    }
++    IOService *nodes[7] = {};
++    unsigned up = 0, drivers = 0;
++    for (int kind = 0; kind < 7; ++kind) {
++        if (!(mask & (1u << kind))) continue;
++        IOService *s = native_hid_sensor_allocate(kind);
++        if (!s) continue;
++        const bool attached = s->metaCast("IOHIDDevice") && s->init() && s->attach(resource);
++        if (attached && s->start(resource)) {up |= 1u << kind; nodes[kind] = s; continue;}
++        if (attached) s->detach(resource);
++        s->release();
++    }
++    IOSleep(1000);
++    for (int kind = 0; kind < 7; ++kind) if (nodes[kind] && sensorHasDriver(nodes[kind], 4)) drivers |= 1u << kind;
++    printf("[sensors] hid devices %#x event drivers %#x\n", up, drivers);
++    thread_t thread = nullptr;
++    if (kernel_thread_start(sensorsThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
++}
+ // The diagnostic arrays are defined further down inside the extern "C" block, so they need a
+ // matching C-linkage declaration ahead of the helpers that use them.
+ extern "C" {
+@@ -311,7 +365,7 @@
+         if(resource && (sendHome==1 || fuxiTouch) && native_hid_class_sizes[4]==208) {
+             void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+             if(handle) {
+-                native_hid_static_init();native_hid_input_meta_status=OSMetaClass::postModLoad(handle);
++                native_hid_static_init();if(sensorBits())fuxi_spu_client_static_init();native_hid_input_meta_status=OSMetaClass::postModLoad(handle);
+                 if(!native_hid_input_meta_status) {
+                     bool started=false;
+                     if(sendHome==1 || fuxiTouch) {
+@@ -342,6 +396,7 @@
+                         bool touchStarted=touch && touch->metaCast("IOHIDDevice") && touch->init() && touch->attach(resource) && touch->start(resource);
+                         if(!touchStarted && touch){touch->detach(resource);OSSafeReleaseNULL(touch);}
+                     }
++                    if(started && sensorBits())publishSensors(resource);
+                     // The offline devices live for this bounded boot. Its
+                     // service attachment and timer remain genuine live objects.
+                 }
+--- keep/src-amp12/before/QcomQrtr.c	2026-12-23 19:07:07
++++ ws/device/package/QcomQrtr.c	2026-12-23 19:07:07
+@@ -7,7 +7,7 @@
+ static void put32(uint8_t *p, uint32_t v) {put16(p, v); put16(p + 2, v >> 16);}
+ 
+ #define CTRL_BYTES 20u  /* command and four words */
+-#define MAX_PACKET 512u
++#define MAX_PACKET 560u
+ 
+ void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *send_context)
+ {
+@@ -47,6 +47,16 @@
+ 
+ /* fuxi 2026-11-25: ask the remote name service for the servers of one service (QRTR NEW_LOOKUP); it answers with NEW_SERVER
+  * packets, which land in the remote list like the broadcast ones. */
++int qcom_qrtr_add_client(QcomQrtr *q, uint32_t port, QcomQrtrReceive receive, void *context)
++{
++    if (q->local_count == QCOM_QRTR_MAX_LOCAL || !port || port == QCOM_QRTR_PORT_CTRL || !receive) return -1;
++    for (uint32_t k = 0; k < q->local_count; ++k) if (q->local[k].port == port) return -1;
++    const unsigned i = q->local_count++;
++    q->local[i].service = 0; q->local[i].instance = 0; q->local[i].port = port; q->local[i].client = 1;
++    q->local[i].receive = receive; q->local[i].context = context;
++    return 0;
++}
++
+ int qcom_qrtr_lookup(QcomQrtr *q, uint32_t service, uint32_t instance)
+ {
+     const uint32_t words[4] = {service, instance, 0, 0};
+@@ -86,6 +96,7 @@
+     if (!service && !instance && !node && !port) return;  /* the end of a listing */
+     for (uint32_t i = 0; i < q->remote_count; ++i) {
+         if (q->remote[i].node != node || q->remote[i].port != port) continue;
++        q->remote_generation++;
+         if (add) {q->remote[i].service = service; q->remote[i].instance = instance; return;}
+         q->remote[i] = q->remote[--q->remote_count];
+         return;
+@@ -93,7 +104,7 @@
+     if (!add || q->remote_count == QCOM_QRTR_MAX_REMOTE) return;
+     q->remote[q->remote_count].service = service; q->remote[q->remote_count].instance = instance;
+     q->remote[q->remote_count].node = node; q->remote[q->remote_count].port = port;
+-    q->remote_count++;
++    (q->remote_generation++, q->remote_count++);
+ }
+ 
+ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
+@@ -111,8 +122,14 @@
+         if (i < q->local_count) q->local[i].receive(q->local[i].context, q, dst_port, src_node, src_port, data, size);
+         else q->rx_unrouted++;
+         if (confirm) {  /* the sender waits for this before it sends more to the port */
++            if (q->resume_ours) {
++                uint8_t pkt[CTRL_BYTES] = {0};
++                put32(pkt, QCOM_QRTR_RESUME_TX); put32(pkt + 4, q->local_node); put32(pkt + 8, dst_port);
++                if (!emit(q, QCOM_QRTR_RESUME_TX, QCOM_QRTR_PORT_CTRL, src_node, QCOM_QRTR_PORT_CTRL, pkt, sizeof pkt)) q->resumes_sent++;
++            } else {
+             const uint32_t words[4] = {src_node, src_port, 0, 0};
+             if (!control(q, QCOM_QRTR_RESUME_TX, words)) q->resumes_sent++;
++            }
+         }
+         return 0;
+     }
+@@ -123,14 +140,14 @@
+         q->remote_node = src_node;
+         if (!q->hello_sent) qcom_qrtr_start(q);
+         q->hello_received = 1;
+-        for (unsigned i = 0; i < q->local_count; ++i) announce(q, i);
++        for (unsigned i = 0; i < q->local_count; ++i) if (!q->local[i].client) announce(q, i);
+         break;
+     case QCOM_QRTR_NEW_SERVER:
+     case QCOM_QRTR_DEL_SERVER:
+         if (size >= CTRL_BYTES) remote_server(q, data + 4, type == QCOM_QRTR_NEW_SERVER);
+         break;
+     case QCOM_QRTR_BYE:
+-        q->remote_count = 0;
++        q->remote_count = 0; q->remote_generation++;
+         q->hello_received = 0;
+         break;
+     default:  /* DEL_CLIENT, RESUME_TX (we never ask), PING, lookups (the remote keeps its own name service) */
+--- keep/src-amp12/before/QcomQrtr.h	2026-12-23 19:07:07
++++ ws/device/package/QcomQrtr.h	2026-12-23 20:28:16
+@@ -13,7 +13,7 @@
+ #define QCOM_QRTR_HEADER 32u
+ #define QCOM_QRTR_PORT_CTRL 0xfffffffeu
+ #define QCOM_QRTR_NODE_BROADCAST 0xffffffffu
+-#define QCOM_QRTR_MAX_LOCAL 8u   /* fuxi 2026-11-25: 4 -> 8 for the DIAG services (lpass and sensors, cntl and data) */
++#define QCOM_QRTR_MAX_LOCAL 20u   /* fuxi 2026-11-25: 4 -> 8 for the DIAG services (lpass and sensors, cntl and data) */
+ #define QCOM_QRTR_MAX_REMOTE 32u
+ 
+ enum {
+@@ -34,7 +34,9 @@
+     uint8_t hello_sent, hello_received;
+     QcomQrtrSend send;
+     void *send_context;
+-    struct {uint32_t service, instance, port; QcomQrtrReceive receive; void *context;} local[QCOM_QRTR_MAX_LOCAL];
++    struct {uint32_t service, instance, port; QcomQrtrReceive receive; void *context; uint32_t client;} local[QCOM_QRTR_MAX_LOCAL];   /* client: not announced */
++    uint32_t remote_generation;                       /* counts changes of the remote services */
++    int resume_ours;                                  /* RESUME_TX names our own node and port (sensors) */
+     uint32_t local_count;
+     struct {uint32_t service, instance, node, port;} remote[QCOM_QRTR_MAX_REMOTE];
+     uint32_t remote_count;
+@@ -48,6 +50,8 @@
+ int qcom_qrtr_add_service(QcomQrtr *q, uint32_t service, uint32_t instance, uint32_t port, QcomQrtrReceive receive, void *context);
+ /* The link is up: says hello. */
+ void qcom_qrtr_start(QcomQrtr *q);
++/* A local client-only port, not announced. 0, or -1 when full or taken. */
++int qcom_qrtr_add_client(QcomQrtr *q, uint32_t port, QcomQrtrReceive receive, void *context);
+ /* One received packet. Returns 0, or -1 when it was not a valid packet. */
+ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length);
+ /* A data packet from our port to the remote's node:port. capacity bounds the packet built on the stack. Returns 0 when queued. */
+--- keep/src-amp12/before/ShengAdsp.h	2026-12-23 19:07:07
++++ ws/device/package/ShengAdsp.h	2026-12-23 19:07:07
+@@ -9,7 +9,7 @@
+ extern "C" {
+ #endif
+ 
+-#define SHENG_ADSP_MAX_MESSAGE 512u
++#define SHENG_ADSP_MAX_MESSAGE 560u
+ 
+ typedef struct ShengAdspChannel ShengAdspChannel;
+ typedef struct {
+--- keep/src-amp12/before/ShengAudioService.cpp	2026-12-23 19:26:39
++++ ws/device/package/ShengAudioService.cpp	2026-12-23 19:26:39
+@@ -162,7 +162,7 @@
+     audio->release();   // the platform's attachment keeps it
+     int haptics = 0;
+     PE_parse_boot_argn("haptics", &haptics, sizeof haptics);
+-    if (haptics <= 0) return;
++    if (haptics <= 0 || !(haptics & 3)) return;   // 4 alone is the torch
+     AHSFirmwareReadyNotifier *ahs = OSTypeAlloc(AHSFirmwareReadyNotifier);
+     if (!ahs || !ahs->init() || !ahs->attach(IOService::getPlatform())) {
+         if (ahs) ahs->release();
+--- keep/src-amp12/before/ShengQrtr.c	2026-12-23 19:07:07
++++ ws/device/package/ShengQrtr.c	2026-12-23 20:28:16
+@@ -29,6 +29,15 @@
+ 
+ static QcomQrtr gQrtr;
+ static ShengAdspChannel *gChannel;
++/* fuxi amp12 (sensors, fuxisensors=N): the router is also called from the sensors thread, so it gets a lock, only when they are on. */
++#include "FuxiSnsQrtr.h"
++#include <kern/locks.h>
++#include <pexpert/pexpert.h>
++extern lck_mtx_t *IOLockAlloc(void);
++static lck_mtx_t *gLock;
++static struct {ShengQrtrServerNotify notify; void *context;} gWatch;
++static void qrtrLock(void) {if (gLock) lck_mtx_lock(gLock);}
++static void qrtrUnlock(void) {if (gLock) lck_mtx_unlock(gLock);}
+ 
+ static int send(void *context, const uint8_t *packet, uint32_t length)
+ {
+@@ -203,6 +212,8 @@
+ static void linkState(void *context, int up)
+ {
+     (void)context;
++    qrtrLock();
++    gQrtr.remote_generation++;
+     if (up) {
+         native_qrtr_stats[10]++;
+         /* a fresh link: forget the old one's hello and services, keep ours */
+@@ -214,15 +225,23 @@
+     } else {
+         native_qrtr_stats[11]++;
+         native_qrtr_stats[0] = 1;
++        if (gLock) gQrtr.remote_count = 0;
+     }
+     counters();
++    qrtrUnlock();
++    if (gWatch.notify) gWatch.notify(gWatch.context);
+ }
+ 
+ static void linkReceive(void *context, const uint8_t *data, uint32_t length)
+ {
+     (void)context;
++    qrtrLock();
++    const uint32_t before = gQrtr.remote_generation;
+     qcom_qrtr_receive(&gQrtr, data, length);
+     counters();
++    const int changed = before != gQrtr.remote_generation;
++    qrtrUnlock();
++    if (changed && gWatch.notify) gWatch.notify(gWatch.context);
+ }
+ 
+ void sheng_qrtr_start(void)
+@@ -230,9 +249,62 @@
+     static const ShengAdspClient client = {linkState, linkReceive};
+     qcom_qrtr_init(&gQrtr, kLocalNode, send, NULL);
+     qcom_qrtr_add_service(&gQrtr, QCOM_SERVLOC_SERVICE, QCOM_SERVLOC_INSTANCE, kLocatorPort, locator, NULL);
+-    gChannel = sheng_adsp_channel("IPCRTR", 1024, 8, 0, &client, NULL);
++    unsigned sensors = 0;
++    if (PE_parse_boot_argn("fuxisensors", &sensors, sizeof sensors) && sensors) {gLock = IOLockAlloc(); gQrtr.resume_ours = 1;}
++    gChannel = gLock ? sheng_adsp_channel("IPCRTR", 2048, 12, 0, &client, NULL) : sheng_adsp_channel("IPCRTR", 1024, 8, 0, &client, NULL);
+     native_qrtr_stats[0] = gChannel ? 1 : -1;
++}
++
++/* ---- the sensors' client ports (FuxiSnsQrtr.h) ---- */
++struct ShengQrtrPort {uint32_t port; ShengQrtrReceive receive; void *context;};
++static struct ShengQrtrPort gSnsPorts[10];
++static uint32_t gSnsCount;
++static void snsReceive(void *context, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from, const uint8_t *data, uint32_t length)
++{
++    (void)q; (void)port;
++    struct ShengQrtrPort *p = context;
++    p->receive(p->context, node, from, data, length);
++}
++int fuxi_sns_qrtr_ready(void) {return gLock && gChannel;}
++ShengQrtrPort *fuxi_sns_qrtr_open_client(ShengQrtrReceive receive, void *context)
++{
++    if (!receive || !gLock || !gChannel) return NULL;
++    struct ShengQrtrPort *p = NULL;
++    qrtrLock();
++    if (gSnsCount < sizeof gSnsPorts / sizeof gSnsPorts[0]) {
++        p = &gSnsPorts[gSnsCount];
++        p->port = 0x100 + gSnsCount; p->receive = receive; p->context = context;
++        if (qcom_qrtr_add_client(&gQrtr, p->port, snsReceive, p)) p = NULL; else gSnsCount++;
++    }
++    qrtrUnlock();
++    return p;
+ }
++uint32_t fuxi_sns_qrtr_port_number(const ShengQrtrPort *port) {return port ? port->port : 0;}
++int fuxi_sns_qrtr_send(ShengQrtrPort *port, uint32_t node, uint32_t dst_port, const void *data, uint32_t length)
++{
++    if (!port || !data || !length) return -1;
++    qrtrLock();
++    const int rc = qcom_qrtr_send_data(&gQrtr, port->port, node, dst_port, (const uint8_t *)data, length);
++    counters();
++    qrtrUnlock();
++    return rc;
++}
++int fuxi_sns_qrtr_find_service(uint32_t service, uint32_t *node, uint32_t *port, uint32_t *instance, uint32_t *generation)
++{
++    qrtrLock();
++    const int i = qcom_qrtr_find_remote(&gQrtr, service);
++    if (i >= 0) {*node = gQrtr.remote[i].node; *port = gQrtr.remote[i].port; *instance = gQrtr.remote[i].instance;}
++    if (generation) *generation = gQrtr.remote_generation;
++    qrtrUnlock();
++    return i >= 0;
++}
++int fuxi_sns_qrtr_watch(ShengQrtrServerNotify notify, void *context)
++{
++    if (!notify || gWatch.notify) return -1;
++    gWatch.context = context;
++    __atomic_store_n(&gWatch.notify, notify, __ATOMIC_RELEASE);
++    return 0;
++}
+ 
+ QcomQrtr *sheng_qrtr_get(void)
+ {

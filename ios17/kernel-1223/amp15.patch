@@ -1,0 +1,82 @@
+diff -urN -x k keep/src-amp15/before/NativeLegacyDisplay.cpp keep/src-amp15/after/NativeLegacyDisplay.cpp
+--- keep/src-amp15/before/NativeLegacyDisplay.cpp	2026-12-23 15:55:02
++++ keep/src-amp15/after/NativeLegacyDisplay.cpp	2026-12-23 22:30:33
+@@ -1094,26 +1094,33 @@
+     // The diagnostic screenshot reads the boot memory, which the display no longer scans: draw the surface on screen into it (rows of the
+     // visible width) so the picture shows what the panel shows.
+     friend void native_legacy_direct_snapshot(void);
++    // fuxi-shotfix: with the DPU scaling a larger canvas (gScaled) the surface is sampled down to the boot memory; every early exit says why.
+     void snapshotLocked() {
+-        if(gScaled)return;
+         IOWorkLoop *loop=getWorkLoop();
+-        if(!loop)return;
++        if(!loop) {printf("fuxi shot: skip, no work loop\n");return;}
+         struct BeginArgs {
+             NativeLegacyDisplay *display;
+             IOMemoryDescriptor *source;
+             IOMemoryMap *bootMap;
+-            uint32_t width,height,srcStride,dstRowBytes;
++            uint32_t width,height,srcStride,dstRowBytes,outWidth,outHeight;
+             bool ok;
+-        } args={this,nullptr,nullptr,0,0,0,0,false};
++            const char *why;
++        } args={this,nullptr,nullptr,0,0,0,0,0,0,false,"work loop refused"};
+         auto beginAction=[](OSObject *,void *a0,void *,void *,void *)->IOReturn {
+             auto *a=static_cast<BeginArgs *>(a0);
+             NativeLegacyDisplay *d=a->display;
+-            if(!d->directOn || d->directBoot || d->shownSlot<0 || !d->bootMapping || !d->shownStride)return kIOReturnSuccess;
++            if(!d->directOn) {a->why="direct scanout off";return kIOReturnSuccess;}
++            if(d->directBoot) {a->why="boot memory on screen";return kIOReturnSuccess;}
++            if(d->shownSlot<0) {a->why="no shown slot";return kIOReturnSuccess;}
++            if(!d->bootMapping) {a->why="no boot mapping";return kIOReturnSuccess;}
++            if(!d->shownStride) {a->why="no stride";return kIOReturnSuccess;}
+             IOMemoryDescriptor *source=d->directSlots[d->shownSlot].memory;
+             PE_Video video={};uint32_t width=0,height=0;d->getDisplayDimensions(&width,&height);
+-            if(!source || PE_current_console(&video) || video.v_baseAddr!=d->bootMapping->getPhysicalAddress() ||
+-               video.v_width!=width || video.v_height!=height || video.v_rowBytes<uint64_t(width)*4)return kIOReturnSuccess;
+-            if(!d->snapshotPin.begin(d->shownSlot,source))return kIOReturnSuccess;
++            if(!source) {a->why="slot without memory";return kIOReturnSuccess;}
++            if(PE_current_console(&video) || video.v_baseAddr!=d->bootMapping->getPhysicalAddress()) {a->why="console is not the boot memory";return kIOReturnSuccess;}
++            if(!scanoutMatches(width,height,video) || video.v_rowBytes<uint64_t(video.v_width)*4) {a->why="size mismatch";return kIOReturnSuccess;}
++            if(d->shownStride<uint64_t(width)*4) {a->why="surface rows are not 4 bytes per pixel";return kIOReturnSuccess;}
++            if(!d->snapshotPin.begin(d->shownSlot,source)) {a->why="slot pin busy";return kIOReturnSuccess;}
+             source->retain();
+             d->bootMapping->retain();
+             a->source=source;
+@@ -1122,16 +1129,33 @@
+             a->height=height;
+             a->srcStride=d->shownStride;
+             a->dstRowBytes=uint32_t(video.v_rowBytes);
++            a->outWidth=uint32_t(video.v_width);
++            a->outHeight=uint32_t(video.v_height);
+             a->ok=true;
+             return kIOReturnSuccess;
+         };
+         loop->runAction(beginAction,this,&args);
+-        if(!args.ok)return;
++        if(!args.ok) {printf("fuxi shot: skip, %s\n",args.why);return;}
+         uint8_t *out=reinterpret_cast<uint8_t *>(args.bootMap->getVirtualAddress());
+         const uint64_t outLen=args.bootMap->getLength();
+         const uint64_t rowBytes=uint64_t(args.width)*4;
+-        for(uint32_t y=0;y<args.height && uint64_t(y+1)*args.dstRowBytes<=outLen;++y)
+-            if(args.source->readBytes(uint64_t(y)*args.srcStride,out+uint64_t(y)*args.dstRowBytes,rowBytes)!=rowBytes)break;
++        // scaleRows keeps its buffers in statics owned by the work loop, so this thread samples through a row of its own.
++        // readBytes copies through a window that is device memory for this carveout: a piece whose length is not a multiple of 32
++        // ends in an unaligned load and panics (12-23, 1179 pixels = 4716 bytes), so whole 64-byte blocks are read.
++        const uint64_t readLen=(rowBytes+63)&~uint64_t(63);
++        const uint64_t lineLen=readLen+64;
++        void *lineMem=readLen<=args.srcStride?IOMallocData(lineLen):nullptr;
++        uint32_t *line=lineMem?reinterpret_cast<uint32_t *>((reinterpret_cast<uintptr_t>(lineMem)+63)&~uintptr_t(63)):nullptr;
++        uint32_t done=0;
++        for(uint32_t y=0;line && y<args.outHeight && uint64_t(y+1)*args.dstRowBytes<=outLen;++y) {
++            const uint64_t sy=uint64_t(y)*args.height/args.outHeight;
++            if(args.source->readBytes(sy*args.srcStride,line,readLen)!=readLen)break;
++            volatile uint32_t *dst=reinterpret_cast<volatile uint32_t *>(out+uint64_t(y)*args.dstRowBytes);
++            for(uint32_t x=0;x<args.outWidth;++x)dst[x]=line[uint64_t(x)*args.width/args.outWidth]|0xff000000u;
++            ++done;
++        }
++        if(lineMem)IOFreeData(lineMem,lineLen);
++        printf("fuxi shot: %ux%u stride %u -> %ux%u, %u rows%s\n",args.width,args.height,args.srcStride,args.outWidth,args.outHeight,done,line?"":" (no memory)");
+         auto endAction=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
+             auto *d=static_cast<NativeLegacyDisplay *>(owner);
+             const auto rel=d->snapshotPin.end();

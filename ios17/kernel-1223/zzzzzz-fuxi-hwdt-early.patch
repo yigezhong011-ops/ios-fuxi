@@ -1,0 +1,19 @@
+fuxi: arm the Gunyah watchdog at the start of bsd_init instead of after the ADSP bring-up.
+
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -597,6 +597,14 @@
+ 	throttle_init();
+ 
+ 	printf(copyright);
++
++	{
++		/* fuxi: arm the Gunyah watchdog before the drivers start (once only; the late probe calls it again) */
++		extern void fuxi_hwdt_start_early(void) __attribute__((weak));
++		if (fuxi_hwdt_start_early) {
++			fuxi_hwdt_start_early();
++		}
++	}
+ 
+ #if CONFIG_DEV_KMEM
+ 	bsd_init_kprintf("calling dev_kmem_init\n");

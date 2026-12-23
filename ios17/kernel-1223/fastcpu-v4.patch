@@ -1,0 +1,112 @@
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -433,12 +433,64 @@
+ int enable_task_set_cluster_type = 0;
+ bool system_ecore_only = false;
+ #endif /* DEVELOPMENT || DEBUG */
++
++/*
++ * fuxi-fast-cpu-first=<bits>: 1 = realtime threads, 2 = other threads at user-initiated
++ * priority or above pick an available fast core (CPUs 3-7) before the lowest-numbered one, and
++ * do not stay on an idle A510 core while a fast core is idle. All cores share one pset on this
++ * board, so the stock order hands these threads to the A510 cores and keeps them there.
++ * With 2 such a thread also preempts the lowest-priority busy fast core rather than an A510 one;
++ * 4 (use 6) = it does so even while an A510 core is idle, as sched_edge_ui_bucket_stays_on_p does.
++ * 8 (use 14) = the compositor's thread and its peers (priority 54 to MAXPRI_USER) take the idle X3 core,
++ * CPU 7, before any other and leave an idle core for it.
++ */
++static uint32_t fuxi_fast_cpu_first = 0;
++#define FUXI_FAST_CPUS 0xF8ULL
++#define FUXI_PRIME_CPU 0x80ULL
++#define FUXI_PRIME_PRI 54
++
++static inline bool
++fuxi_wants_prime(thread_t thread, cpumap_t idle_map)
++{
++	return (fuxi_fast_cpu_first & 8) && (idle_map & FUXI_PRIME_CPU) != 0 &&
++	       thread->sched_pri >= FUXI_PRIME_PRI && thread->sched_pri <= MAXPRI_USER;
++}
++
++static inline int
++fuxi_first_cpu(cpumap_t map, cpumap_t fast_cpus, uint32_t who)
++{
++	cpumap_t fast = (fuxi_fast_cpu_first & who) ? (map & fast_cpus) : 0;
++	return lsb_first(fast ? fast : map);
++}
++
++/* The busy fast core running the lowest priority below the thread's own, or PROCESSOR_NULL. */
++static processor_t
++fuxi_busy_fast_cpu(processor_set_t pset, thread_t thread)
++{
++	cpumap_t map = (pset->cpu_state_map[PROCESSOR_RUNNING] | pset->cpu_state_map[PROCESSOR_DISPATCHING]) &
++	    pset->recommended_bitmask & pset->primary_map & FUXI_FAST_CPUS &
++	    ~pset->pending_AST_URGENT_cpu_mask & ~pset->pending_AST_PREEMPT_cpu_mask;
++	processor_t best = PROCESSOR_NULL;
++	integer_t best_pri = thread->sched_pri;
++
++	for (int cpuid = lsb_first(map); cpuid >= 0; cpuid = lsb_next(map, cpuid)) {
++		processor_t candidate = processor_array[cpuid];
++		if (candidate->current_pri < best_pri) {
++			best_pri = candidate->current_pri;
++			best = candidate;
++		}
++	}
++	return best;
++}
+ 
+ void
+ sched_init(void)
+ {
+ 	boolean_t direct_handoff = FALSE;
+ 	kprintf("Scheduler: Default of %s\n", SCHED(sched_name));
++
++	/* fuxi: CPUs 0-2 are the slow A510 cores; default 0 keeps the stock order */
++	(void)PE_parse_boot_argn("fuxi-fast-cpu-first", &fuxi_fast_cpu_first, sizeof(fuxi_fast_cpu_first));
+ 
+ 	if (!PE_parse_boot_argn("sched_pri_decay_limit", &sched_pri_decay_band_limit, sizeof(sched_pri_decay_band_limit))) {
+ 		/* No boot-args, check in device tree */
+@@ -5175,7 +5227,12 @@
+ 					 * If the rotation bitmask to force a migration is set for this core and there's an idle core that
+ 					 * that needn't be avoided, don't continue running on the same core.
+ 					 */
+-					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_primary_map != 0)) {
++					bool fuxi_leave_slow = (fuxi_fast_cpu_first & 2) && thread->sched_pri >= BASEPRI_USER_INITIATED &&
++					    thread->sched_pri < BASEPRI_RTQUEUES && !(FUXI_FAST_CPUS & BIT(processor->cpu_id)) &&
++					    (idle_primary_map & FUXI_FAST_CPUS) != 0;
++					fuxi_leave_slow = fuxi_leave_slow || (processor->cpu_id != 7 && fuxi_wants_prime(thread, idle_primary_map));
++					if (!fuxi_leave_slow &&
++					    !(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_primary_map != 0)) {
+ 						return processor;
+ 					}
+ 				}
+@@ -5369,7 +5426,19 @@
+ 		/*
+ 		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
+ 		 */
+-		cpuid = lsb_first(idle_primary_map);
++		if (fuxi_wants_prime(thread, idle_primary_map)) {
++			return processor_array[7];
++		}
++		const bool fuxi_ui = (fuxi_fast_cpu_first & 2) && thread->sched_pri >= BASEPRI_USER_INITIATED;
++		if (fuxi_ui && (idle_primary_map & FUXI_FAST_CPUS) == 0 &&
++		    (idle_primary_map == 0 || (fuxi_fast_cpu_first & 4))) {
++			processor_t fuxi_busy = fuxi_busy_fast_cpu(pset, thread);
++			if (fuxi_busy != PROCESSOR_NULL) {
++				pset->last_chosen = fuxi_busy->cpu_id;
++				return fuxi_busy;
++			}
++		}
++		cpuid = fuxi_first_cpu(idle_primary_map, FUXI_FAST_CPUS, fuxi_ui ? 2 : 0);
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			return processor;
+@@ -8575,7 +8644,8 @@
+ 		primary_map = bit_ror64(primary_map, 1);
+ 	}
+ 
+-	int rotid = lsb_first(primary_map);
++	/* primary_map was rotated right by one above when CPU 0 is avoided: rotate the mask with it */
++	int rotid = fuxi_first_cpu(primary_map, avoid_cpu0 ? bit_ror64(FUXI_FAST_CPUS, 1) : FUXI_FAST_CPUS, 1);
+ 	if (rotid >= 0) {
+ 		int cpuid = avoid_cpu0 ? ((rotid + 1) & 63) : rotid;
+ 

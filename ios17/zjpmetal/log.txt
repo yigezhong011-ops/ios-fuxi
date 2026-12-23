@@ -1,0 +1,17 @@
+0b356dd 2026-12-23 fuxi zjp-v7: nm-upl-async - do not wait for the GPU after a tiled texture upload (off by default)
+1ed15b8 2026-12-23 fuxi zjp-v6: nm-mid-kick - submit the first part of a compositor frame while the rest is encoded (off by default)
+05c40ba 2026-12-23 fuxi zjp-v5: nm-comp-imp / nm-sub-imp raise one helper thread of backboardd (off by default)
+a1f876c 2026-12-23 zjp Keep Rust jump tables out of the PAC trampolines (Kerfand UniXNU c5e4924)
+753cc44 2026-12-23 zjp zjp-v2: zjp-v1 + zjp-cpu2 (less CPU per commit)
+730a8c4 2026-12-23 zjp zjp-v1: keep the UBWC shadow's pitch on textures that borrow it (backdrop blur read black)
+ce863fa 2026-12-23 zjp zjp-v0-prof8: diagnostics through stderr (fuxi-oslog=backboardd)
+62f94b8 2026-12-23 zjp zjp-v0-prof7: wall time per driver entry point
+a89118f 2026-12-23 zjp zjp-v0-prof6: encode time per CPU cluster
+5456443 2026-12-23 zjp zjp-v0-prof5: 54x120 thumbnail of the composited frame through os_log
+002f173 2026-12-23 zjp zjp-v0-prof4: commit interval split with commpage clock only
+8ab9dd0 2026-12-23 zjp zjp-v0-prof3: fix CPU-number register (TPIDR_EL0), per-commit on-CPU split, COM3 error mirror
+d997dec 2026-12-22 fuxi zjp-v0-prof2: zero-syscall commit wall/max + TPIDRRO_EL0 cluster hits in Z5s
+ecc46f4 2026-12-22 fuxi zjp-v0-stat: mall10h baseline behavior + identical ZL L/clean/cb/sid stats
+bb3f7d8 2026-12-22 DSH-Fuxi zjp-v0: add low-overhead startup pacing & 5s COM3 stats (zero behavior change)
+8a3ecb3 2026-12-22 DSH-Fuxi zjp-v0-base: iOS 17.7 4K baseline from NativeMetal17k7-24d15979 (mall10h)
+24d1597 2026-12-20 Sharky Wang fix(command-buffer): replace @try/@finally with RAII guard for -fno-objc-exceptions (#88)
